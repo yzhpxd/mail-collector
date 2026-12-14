@@ -250,6 +250,7 @@ def poll_loop():
 
 PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%231a73e8'/%3E%3Cpath d='M18 30h64v40H18z' fill='white'/%3E%3Cpath d='M18 32l32 24 32-24' fill='none' stroke='%231a73e8' stroke-width='6'/%3E%3C/svg%3E">
 <title>邮件</title>
 <style>
 *{{box-sizing:border-box}}
@@ -477,7 +478,15 @@ class Handler(BaseHTTPRequestHandler):
                                status_line, self.sidebar_html())
                 return
             account, sender, subject, date, body, is_html = row
-            body_html = body if is_html else html.escape(body)
+            if is_html:
+                body_html = ('<iframe id="mailframe" sandbox="allow-same-origin" '
+                             'style="width:100%;border:0;min-height:300px" '
+                             'srcdoc="' + html.escape(body, quote=True) + '"></iframe>'
+                             '<script>document.getElementById("mailframe").onload=function(){'
+                             'try{this.style.height=(this.contentDocument.body.scrollHeight+30)+"px";}'
+                             'catch(e){}};</script>')
+            else:
+                body_html = html.escape(body)
             initial = html.escape((sender.strip()[:1] or "?").upper())
             color = AVATAR_COLORS[sum(sender.encode()) % len(AVATAR_COLORS)]
             self.send_html(
