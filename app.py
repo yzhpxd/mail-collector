@@ -40,6 +40,10 @@ IMAP_HOSTS = {
     "qq.com": "imap.qq.com",
     "163.com": "imap.163.com",
     "126.com": "imap.126.com",
+    "vip.163.com": "imap.vip.163.com",
+    "vip.126.com": "imap.vip.126.com",
+    "yeah.net": "imap.yeah.net",
+    "188.com": "imap.188.com",
     "icloud.com": "imap.mail.me.com",
     "me.com": "imap.mail.me.com",
 }
@@ -136,12 +140,26 @@ def extract_body(msg):
     return text_body or "(无正文)", 0
 
 
+
+def imap_id(imap):
+    """网易 163/126 要求登录后先发 ID 命令，否则 SELECT 被拒。"""
+    try:
+        imaplib.Commands.setdefault("ID", ("AUTH", "SELECTED"))
+        imap._simple_command(
+            "ID", '("name" "mail-collector" "version" "1.0" '
+                  '"vendor" "mail-collector" "support-email" "admin@example.com")')
+    except Exception:
+        pass
+
 def fetch_account(acct, conn):
     new = 0
     imap = imaplib.IMAP4_SSL(acct["host"], 993, timeout=30)
     try:
         imap.login(acct["user"], acct["password"])
-        imap.select("INBOX", readonly=True)
+        imap_id(imap)
+        typ, _ = imap.select("INBOX", readonly=True)
+        if typ != "OK":
+            raise RuntimeError("打开收件箱失败")
         # Only look at the most recent 50 messages each round.
         status, data = imap.uid("search", None, "ALL")
         if status != "OK":
