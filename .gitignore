@@ -1,4 +1,5 @@
 config.json
 mail.db
+secret.key
 __pycache__/
 *.bak*

@@ -3,7 +3,9 @@
 Stdlib only. Config in config.json next to this file (see config.example.json).
 """
 import email
+import base64
 import hashlib
+import hmac
 import html
 import imaplib
 import json
@@ -48,6 +50,53 @@ IMAP_HOSTS = {
     "me.com": "imap.mail.me.com",
 }
 
+KEY_PATH = os.path.join(BASE, "secret.key")
+
+
+def _load_key():
+    """Encryption key for stored app passwords, kept in its own 0600 file."""
+    if os.path.exists(KEY_PATH):
+        with open(KEY_PATH, "rb") as f:
+            return base64.b64decode(f.read().strip())
+    key = os.urandom(32)
+    fd = os.open(KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(base64.b64encode(key))
+    return key
+
+
+_KEY = _load_key()
+
+
+def _keystream(nonce, length):
+    out = b""
+    counter = 0
+    while len(out) < length:
+        out += hmac.new(_KEY, nonce + counter.to_bytes(4, "big"),
+                        hashlib.sha256).digest()
+        counter += 1
+    return out[:length]
+
+
+def encrypt_secret(plain):
+    data = plain.encode("utf-8")
+    nonce = os.urandom(16)
+    cipher = bytes(a ^ b for a, b in zip(data, _keystream(nonce, len(data))))
+    tag = hmac.new(_KEY, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    return "enc:v1:" + base64.b64encode(nonce + tag + cipher).decode()
+
+
+def decrypt_secret(stored):
+    if not stored.startswith("enc:v1:"):
+        return stored  # legacy plaintext, migrated on startup
+    raw = base64.b64decode(stored[7:])
+    nonce, tag, cipher = raw[:16], raw[16:32], raw[32:]
+    expect = hmac.new(_KEY, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(tag, expect):
+        raise ValueError("stored password failed integrity check")
+    data = bytes(a ^ b for a, b in zip(cipher, _keystream(nonce, len(cipher))))
+    return data.decode("utf-8")
+
 
 def load_accounts():
     conn = db()
@@ -55,7 +104,7 @@ def load_accounts():
         "SELECT name,label,host,user,password FROM accounts ORDER BY id").fetchall()
     conn.close()
     return [{"name": r[0], "label": r[1], "host": r[2], "user": r[3],
-             "password": r[4]} for r in rows]
+             "password": decrypt_secret(r[4])} for r in rows]
 WEB_PASSWORD = CFG["web_password"]
 PORT = int(CFG.get("port", 8765))
 POLL_SECONDS = int(CFG.get("poll_seconds", 60))
@@ -87,8 +136,13 @@ def db():
                 "INSERT OR IGNORE INTO accounts(name,label,host,user,password)"
                 " VALUES(?,?,?,?,?)",
                 (acct["name"], acct.get("label", acct["name"]), acct["host"],
-                 acct["user"], acct["password"]))
+                 acct["user"], encrypt_secret(acct["password"])))
         conn.commit()
+    for row_id, stored in conn.execute(
+            "SELECT id,password FROM accounts").fetchall():
+        if stored and not stored.startswith("enc:v1:"):
+            conn.execute("UPDATE accounts SET password=? WHERE id=?",
+                         (encrypt_secret(stored), row_id))
     cols = [r[1] for r in conn.execute("PRAGMA table_info(mails)")]
     if "translated" not in cols:
         conn.execute("ALTER TABLE mails ADD COLUMN translated TEXT")
@@ -144,7 +198,7 @@ def extract_body(msg):
 def imap_id(imap):
     """网易 163/126 要求登录后先发 ID 命令，否则 SELECT 被拒。"""
     try:
-        imaplib.Commands.setdefault("ID", ("AUTH", "SELECTED"))
+        imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
         imap._simple_command(
             "ID", '("name" "mail-collector" "version" "1.0" '
                   '"vendor" "mail-collector" "support-email" "admin@example.com")')
@@ -155,6 +209,7 @@ def fetch_account(acct, conn):
     new = 0
     imap = imaplib.IMAP4_SSL(acct["host"], 993, timeout=30)
     try:
+        imap_id(imap)
         imap.login(acct["user"], acct["password"])
         imap_id(imap)
         typ, _ = imap.select("INBOX", readonly=True)
@@ -196,13 +251,15 @@ def fetch_account(acct, conn):
     return new
 
 
-def fetch_all():
+def fetch_all(only=None):
     if not fetch_lock.acquire(blocking=False):
         return "正在收取中"
     try:
         conn = db()
         results = []
         for acct in load_accounts():
+            if only and acct["name"] != only and acct["user"] != only:
+                continue
             try:
                 n = fetch_account(acct, conn)
                 results.append(f"{acct['name']} +{n}")
@@ -286,7 +343,7 @@ button{{background:#0b57d0;color:#fff;border:0;border-radius:20px;padding:9px 18
 font-size:14px;cursor:pointer;white-space:nowrap}}
 button:hover{{box-shadow:0 1px 4px rgba(0,0,0,.25)}}
 .layout{{display:flex;max-width:1280px;margin:0 auto;align-items:flex-start;padding:0 8px}}
-aside{{width:232px;flex:none;padding:6px 14px 12px 6px;position:sticky;top:62px}}
+aside{{width:232px;flex:none;padding:6px 14px 12px 6px;position:sticky;top:62px;max-height:calc(100vh - 70px);overflow-y:auto}}
 aside .box{{padding:4px 0}}
 aside a{{display:flex;justify-content:space-between;align-items:center;
 padding:7px 12px 7px 20px;border-radius:0 20px 20px 0;color:#202124;font-size:14px;
@@ -379,12 +436,12 @@ border-radius:8px;font-size:13.5px}}
 <button type="button" class="burger" onclick="document.body.classList.toggle('drawer')">☰</button>
 <input name="q" placeholder="搜索邮件" value="{q}">
 <span id="status" class="status">{status}</span></form>
-<button onclick="fetchNow(this)">⟳ 立即收取</button></header>
+<button onclick="fetchNow(this,'{cur_account}')">⟳ 立即收取</button><button onclick="fetchNow(this,'')" style="background:#e8f0fe;color:#0b57d0">全部收取</button></header>
 <div class="overlay" onclick="document.body.classList.remove('drawer')"></div>
 <div class="layout"><aside>{sidebar}</aside><main>{content}</main></div>
 <script>
-async function fetchNow(btn){{btn.disabled=true;btn.textContent='收取中…';
- const r=await fetch('/fetch',{{method:'POST'}});const t=await r.text();
+async function fetchNow(btn,acct){{btn.disabled=true;btn.textContent='收取中…';
+ const r=await fetch('/fetch'+(acct?'?account='+encodeURIComponent(acct):''),{{method:'POST'}});const t=await r.text();
  document.getElementById('status').textContent=t;location.reload();}}
 async function starNow(btn,id){{const r=await fetch('/star?id='+id,{{method:'POST'}});
  const t=await r.text();btn.textContent=t==='1'?'★':'☆';btn.classList.toggle('on',t==='1');}}
@@ -457,9 +514,10 @@ class Handler(BaseHTTPRequestHandler):
             '</form></details>')
         return '<div class="box">' + "".join(items) + "</div>" + form
 
-    def send_html(self, content, status_line="", sidebar="", q=""):
+    def send_html(self, content, status_line="", sidebar="", q="", cur_account=""):
         body = PAGE.format(status=html.escape(status_line), content=content,
-                           sidebar=sidebar, q=html.escape(q, quote=True)).encode()
+                           sidebar=sidebar, q=html.escape(q, quote=True),
+                           cur_account=html.escape(cur_account, quote=True)).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -574,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'starNow(this,{r[0]})">{star_ch}</button>'
                     f'</div>')
             content = "".join(parts)
-        self.send_html(content, status_line, self.sidebar_html(account_filter), q)
+        self.send_html(content, status_line, self.sidebar_html(account_filter), q, account_filter)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -622,7 +680,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             label = form.get("label", [""])[0].strip()
             user = form.get("user", [""])[0].strip()
-            password = form.get("password", [""])[0]
+            password = "".join(form.get("password", [""])[0].split())
             host = form.get("host", [""])[0].strip()
             if not host:
                 domain = user.rsplit("@", 1)[-1].lower() if "@" in user else ""
@@ -637,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             # Verify IMAP login before saving.
             try:
                 imap = imaplib.IMAP4_SSL(host, 993, timeout=20)
+                imap_id(imap)
                 imap.login(user, password)
                 imap.logout()
             except Exception as e:
@@ -654,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
                 suffix += 1
             conn.execute(
                 "INSERT INTO accounts(name,label,host,user,password) VALUES(?,?,?,?,?)",
-                (name, label, host, user, password))
+                (name, label, host, user, encrypt_secret(password)))
             conn.commit()
             conn.close()
             threading.Thread(target=fetch_all, daemon=True).start()
@@ -717,12 +776,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
-        if self.path == "/fetch":
+        if urlparse(self.path).path == "/fetch":
             if not self.authed():
                 self.send_response(401)
                 self.end_headers()
                 return
-            result = fetch_all()
+            only = parse_qs(urlparse(self.path).query).get("account", [""])[0]
+            result = fetch_all(only or None)
             body = f"收取完成 {last_fetch['time']}：{result}".encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
