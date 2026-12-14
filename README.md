@@ -1,0 +1,67 @@
+# mail-collector
+
+把多个邮箱（AOL、Yahoo、Gmail、Outlook、QQ、163 等）汇到一个网页里看的自建邮件收取器。单个 Python 文件、只用标准库，丢到一台境外 VPS 上跑，国内打开网页就能看邮件，不用翻墙、不用在每个邮箱之间切换。
+
+界面仿 Gmail：左侧邮箱列表、顶部搜索、邮件卡片列表、未读蓝点、星标收藏，手机上是 Gmail App 式布局（搜索条 + 侧边抽屉）。
+
+## 功能
+
+- 每 60 秒自动用 IMAP 收取所有已添加邮箱的新邮件，也可点按钮手动收取
+- 网页自助添加/删除邮箱：填名称、邮箱地址、应用密码即可，IMAP 服务器按域名自动识别（aol / yahoo / gmail / outlook / qq / 163 / 126 / icloud），也可手动填
+- 添加时先验证 IMAP 登录，密码错不会保存
+- 邮件搜索：发件人、主题、正文
+- 一键翻译成中文（免费接口，译文缓存）
+- 已读/未读、星标收藏
+- 访问密码保护，邮件和账号存本地 SQLite
+
+## 快速开始
+
+需要 Python 3.9+，无第三方依赖。
+
+```bash
+git clone https://github.com/yzhpxd/mail-collector.git
+cd mail-collector
+cp config.example.json config.json
+# 编辑 config.json：改 web_password；accounts 可留空，之后在网页里添加
+python3 app.py
+```
+
+默认监听 `127.0.0.1:8765`。建议用 Caddy / Nginx 反代并开 HTTPS，例如 Caddyfile：
+
+```
+mail.example.com {
+	reverse_proxy 127.0.0.1:8765
+}
+```
+
+## 配置
+
+`config.json`：
+
+| 字段 | 说明 |
+|---|---|
+| `web_password` | 网页访问密码，务必改掉 |
+| `port` | 监听端口，默认 8765 |
+| `poll_seconds` | 自动收取间隔秒数，默认 60 |
+| `accounts` | 初始邮箱列表（可选），之后可在网页里增删 |
+
+每个邮箱要用**应用密码**登录 IMAP（AOL、Yahoo、Gmail 等都不允许第三方客户端用登录密码），在各邮箱的账号安全设置里生成。
+
+## systemd 部署
+
+```bash
+sudo cp mail-collector.service /etc/systemd/system/
+# 按实际路径改 service 里的 WorkingDirectory / ExecStart
+sudo systemctl daemon-reload
+sudo systemctl enable --now mail-collector
+```
+
+## 注意
+
+- 应用密码和邮件都存在服务器本地（`mail.db`、`config.json`），请保管好服务器，并给 `config.json` 设 600 权限
+- 翻译走免费接口，长邮件只译前约 9000 字
+- 这是个人自用小工具，没有多用户、发信等功能
+
+## License
+
+MIT

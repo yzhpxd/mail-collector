@@ -1,0 +1,4 @@
+config.json
+mail.db
+__pycache__/
+*.bak*

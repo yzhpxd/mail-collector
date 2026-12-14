@@ -1,0 +1,1 @@
+{"accounts":[{"host":"imap.aol.com","name":"AOL","password":"AOL应用密码","user":"你的地址@aol.com"},{"host":"imap.mail.yahoo.com","name":"Yahoo","password":"Yahoo应用密码","user":"你的地址@yahoo.com"}],"poll_seconds":60,"port":8765,"web_password":"改成你自己的访问密码"}
