@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import html
+import gzip
 import imaplib
 import json
 import os
@@ -123,7 +124,7 @@ def load_accounts():
     conn = db()
     rows = conn.execute(
         "SELECT name,label,host,user,password,auth,client_id"
-        " FROM accounts ORDER BY id").fetchall()
+        " FROM accounts ORDER BY sort, id").fetchall()
     conn.close()
     return [{"name": r[0], "label": r[1], "host": r[2], "user": r[3],
              "password": decrypt_secret(r[4]), "auth": r[5] or "password",
@@ -328,6 +329,9 @@ def db():
         conn.execute("ALTER TABLE accounts ADD COLUMN auth TEXT DEFAULT 'password'")
     if "client_id" not in acols:
         conn.execute("ALTER TABLE accounts ADD COLUMN client_id TEXT")
+    if "sort" not in acols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN sort INTEGER")
+    conn.execute("UPDATE accounts SET sort=id WHERE sort IS NULL")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS deleted_mails("
         "account TEXT, uid TEXT, PRIMARY KEY(account, uid))")
@@ -342,6 +346,10 @@ def db():
         conn.execute("ALTER TABLE mails ADD COLUMN folder TEXT DEFAULT 'INBOX'")
     if "msgid" not in cols:
         conn.execute("ALTER TABLE mails ADD COLUMN msgid TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mails_date"
+                 " ON mails(date DESC, id DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mails_account_date"
+                 " ON mails(account, date DESC, id DESC)")
     conn.commit()
     return conn
 
@@ -681,7 +689,7 @@ position:sticky;top:0;z-index:10}}
 display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:16px}}
 .search{{flex:1;max-width:640px;background:#e9eef6;border-radius:24px;padding:11px 18px;
 color:#5f6368;font-size:14px;display:flex;gap:10px;align-items:center}}
-.status{{color:#5f6368;font-size:12px;white-space:nowrap}}
+.status{{color:#5f6368;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:42%;flex:none}}
 button{{background:#0b57d0;color:#fff;border:0;border-radius:20px;padding:9px 18px;
 font-size:14px;cursor:pointer;white-space:nowrap}}
 button:hover{{box-shadow:0 1px 4px rgba(0,0,0,.25)}}
@@ -727,6 +735,19 @@ margin-bottom:18px}}
 border-bottom:1px solid #e0e3e7}}
 .backbar a{{color:#444746;text-decoration:none;font-size:20px;padding:2px 8px;border-radius:50%}}
 .backbar a:hover{{background:#e9eef6}}
+aside .acct.dragging{{background:#d3e3fd;border-radius:10px;opacity:.92;
+box-shadow:0 4px 14px rgba(0,0,0,.22);position:relative;z-index:5}}
+aside .acct{{touch-action:pan-y}}
+aside .acct a{{-webkit-user-drag:none;user-select:none}}
+body.dragging-acct{{user-select:none;cursor:grabbing}}
+body.dragging-acct aside .acct{{touch-action:none}}
+aside .seq{{color:#5f6368;font-size:12px;min-width:18px;text-align:right;flex:none}}
+aside .handle{{cursor:grab;color:#9aa0a6;padding:4px 2px 4px 6px;flex:none;
+touch-action:none;user-select:none;-webkit-user-drag:none;font-size:14px}}
+aside .handle:active{{cursor:grabbing}}
+.acctsearch{{width:100%;padding:9px 12px;margin-bottom:10px;border:1px solid #dadce0;
+border-radius:20px;font-size:13.5px;background:#fff;outline:none}}
+.acctsearch:focus{{border-color:#0b57d0}}
 .addbox{{margin-top:14px;background:#fff;border-radius:14px;padding:12px 14px;
 box-shadow:0 1px 2px rgba(60,64,67,.12)}}
 .addbox b{{font-size:14px}}
@@ -738,7 +759,7 @@ border-radius:8px;font-size:13.5px}}
 .from{{width:110px}}.date{{width:64px}}.detail{{padding:16px}}}}
 
 .burger{{display:none;background:none;color:#444746;font-size:20px;padding:0 4px;box-shadow:none}}
-.search input{{flex:1;border:0;background:none;outline:none;font-size:15px;min-width:0}}
+.search input{{flex:1;border:0;background:none;outline:none;font-size:15px;min-width:110px}}
 .rmain{{flex:1;min-width:0}}
 .r1{{display:flex;align-items:baseline;gap:8px}}
 .r1 .from{{flex:1;width:auto}}
@@ -780,13 +801,16 @@ border-radius:8px;font-size:13.5px}}
 <button type="button" class="burger" onclick="document.body.classList.toggle('drawer')">☰</button>
 <input name="q" placeholder="搜索邮件" value="{q}">
 <span id="status" class="status">{status}</span></form>
-<button onclick="location.href='/compose?account='+encodeURIComponent('{cur_account}')">✎ 写邮件</button><button onclick="fetchNow(this,'{cur_account}')">⟳ 立即收取</button><button onclick="fetchNow(this,'')" style="background:#e8f0fe;color:#0b57d0">全部收取</button></header>
+<button onclick="location.href='/compose?account='+encodeURIComponent('{cur_account}')">✎ 写邮件</button><button onclick="fetchNow(this,'{cur_account}')">⟳ 立即收取</button><button onclick="fetchNow(this,'')">全部收取</button></header>
 <div class="overlay" onclick="document.body.classList.remove('drawer')"></div>
 <div class="layout"><aside>{sidebar}</aside><main>{content}</main></div>
 <script>
 async function fetchNow(btn,acct){{btn.disabled=true;btn.textContent='收取中…';
  const r=await fetch('/fetch'+(acct?'?account='+encodeURIComponent(acct):''),{{method:'POST'}});const t=await r.text();
  document.getElementById('status').textContent=t;location.reload();}}
+function filterAccts(v){{v=v.trim().toLowerCase();
+ document.querySelectorAll('aside .acct').forEach(function(row){{
+  row.style.display=(!v||row.dataset.search.includes(v))?'':'none';}});}}
 function toggleAll(cb){{document.querySelectorAll('.sel').forEach(function(x){{x.checked=cb.checked;}});}}
 async function deleteSel(){{const ids=[...document.querySelectorAll('.sel:checked')].map(x=>x.value);
  if(!ids.length){{alert('先勾选要删除的邮件');return;}}
@@ -795,6 +819,28 @@ async function deleteSel(){{const ids=[...document.querySelectorAll('.sel:checke
  await fetch('/delete',{{method:'POST',body:body}});location.reload();}}
 async function starNow(btn,id){{const r=await fetch('/star?id='+id,{{method:'POST'}});
  const t=await r.text();btn.textContent=t==='1'?'★':'☆';btn.classList.toggle('on',t==='1');}}
+async function saveOrder(box){{
+ const names=[...box.querySelectorAll('.acct')].map(function(x){{return x.dataset.name;}});
+ const body=new URLSearchParams({{names:names.join(',')}});
+ await fetch('/accounts/reorder',{{method:'POST',body:body}});
+}}
+// 拖动排序，照 tanZ 面板写法：整行 draggable，按住拖，松手保存
+let draggedRow=null;
+document.querySelectorAll('aside .acct').forEach(function(row){{
+ row.addEventListener('dragstart',function(e){{draggedRow=this;
+  e.dataTransfer.effectAllowed='move';
+  try{{e.dataTransfer.setData('text/plain',row.dataset.name);}}catch(err){{}}
+  setTimeout(function(){{row.classList.add('dragging');}},0);}});
+ row.addEventListener('dragend',function(){{this.classList.remove('dragging');
+  saveOrder(this.parentElement);}});
+ row.addEventListener('dragover',function(e){{e.preventDefault();
+  if(!draggedRow||draggedRow===this)return;
+  const bounding=this.getBoundingClientRect();
+  const offset=e.clientY-bounding.top;
+  if(offset>bounding.height/2)this.parentNode.insertBefore(draggedRow,this.nextSibling);
+  else this.parentNode.insertBefore(draggedRow,this);
+  document.querySelectorAll('aside .acct .seq').forEach(function(el,i){{el.textContent=i+1;}});}});
+}});
 async function renameAcct(name,label){{const v=prompt('邮箱名称',label);
  if(!v||v.trim()===label)return;
  const body=new URLSearchParams({{name:name,label:v.trim()}});
@@ -842,12 +888,14 @@ class Handler(BaseHTTPRequestHandler):
         total = sum(counts.values())
         items = [(f'<a href="/" class="{"on" if not current else ""}">'
                   f'<span>全部邮箱</span><span class="cnt">{total}</span></a>')]
-        for acct in load_accounts():
+        for seq, acct in enumerate(load_accounts(), 1):
             name = acct["name"]
             label = acct.get("label", name)
             on = "on" if current == name else ""
             items.append(
-                '<div class="acct">'
+                f'<div class="acct" draggable="true" data-name="{html.escape(name, quote=True)}" data-search="{html.escape((label + " " + acct["user"]).lower(), quote=True)}">'
+                f'<span class="seq">{seq}</span>'
+                '<span class="handle" title="按住拖拽排序">☰</span>'
                 f'<a href="/?account={urllib.parse.quote(name)}" class="{on}" style="flex:1">'
                 f'<span>✉ {html.escape(label)}</span>'
                 f'<span class="cnt">{counts.get(name, 0)}</span></a>'
@@ -879,7 +927,9 @@ class Handler(BaseHTTPRequestHandler):
             '<input name="client_id" placeholder="微软应用 client_id" required>'
             '<button type="submit">开始微软授权</button>'
             '</form></details>')
-        return '<div class="box">' + "".join(items) + "</div>" + form
+        search = ('<input class="acctsearch" placeholder="搜索邮箱" '
+                  'oninput="filterAccts(this.value)">')
+        return search + '<div class="box">' + "".join(items) + "</div>" + form
 
     def send_html(self, content, status_line="", sidebar="", q="", cur_account=""):
         body = PAGE.format(status=html.escape(status_line), content=content,
@@ -887,6 +937,10 @@ class Handler(BaseHTTPRequestHandler):
                            cur_account=html.escape(cur_account, quote=True)).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, 6)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1042,8 +1096,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         account_filter = parse_qs(parsed.query).get("account", [""])[0]
         q = parse_qs(parsed.query).get("q", [""])[0].strip()
-        sql = ("SELECT id,account,sender,subject,date,body,is_html,is_read,starred,folder"
-               " FROM mails WHERE 1=1")
+        sql = ("SELECT id,account,sender,subject,date,substr(body,1,800),"
+               "is_html,is_read,starred,folder FROM mails WHERE 1=1")
         params = []
         if account_filter:
             sql += " AND account=?"
@@ -1199,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
                 '授权成功后刷新首页左侧就会出现该邮箱。</p>',
                 "", "")
             return
-        if self.path in ("/accounts/add", "/accounts/delete", "/accounts/rename"):
+        if self.path in ("/accounts/add", "/accounts/delete", "/accounts/rename", "/accounts/reorder"):
             if not self.authed():
                 self.send_response(302)
                 self.send_header("Location", "/login")
@@ -1212,6 +1266,22 @@ class Handler(BaseHTTPRequestHandler):
                 if new_label:
                     conn.execute("UPDATE accounts SET label=? WHERE name=?",
                                  (new_label, form.get("name", [""])[0]))
+                    conn.commit()
+                conn.close()
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            if self.path == "/accounts/reorder":
+                names = [n for n in form.get("names", [""])[0].split(",") if n]
+                existing = {r[0] for r in conn.execute(
+                    "SELECT name FROM accounts").fetchall()}
+                if set(names) == existing and len(names) == len(existing):
+                    for pos, n in enumerate(names):
+                        conn.execute(
+                            "UPDATE accounts SET sort=? WHERE name=?",
+                            (pos, n))
                     conn.commit()
                 conn.close()
                 self.send_response(200)
