@@ -11,12 +11,14 @@ import imaplib
 import json
 import os
 import re
+import smtplib
 import sqlite3
+from email.message import EmailMessage
 import urllib.parse
 import urllib.request
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +50,25 @@ IMAP_HOSTS = {
     "188.com": "imap.188.com",
     "icloud.com": "imap.mail.me.com",
     "me.com": "imap.mail.me.com",
+}
+
+SMTP_HOSTS = {  # domain -> (host, port, use_ssl)
+    "aol.com": ("smtp.aol.com", 465, True),
+    "yahoo.com": ("smtp.mail.yahoo.com", 465, True),
+    "yahoo.com.tw": ("smtp.mail.yahoo.com", 465, True),
+    "gmail.com": ("smtp.gmail.com", 465, True),
+    "outlook.com": ("smtp.office365.com", 587, False),
+    "hotmail.com": ("smtp.office365.com", 587, False),
+    "live.com": ("smtp.office365.com", 587, False),
+    "qq.com": ("smtp.qq.com", 465, True),
+    "163.com": ("smtp.163.com", 465, True),
+    "126.com": ("smtp.126.com", 465, True),
+    "vip.163.com": ("smtp.vip.163.com", 465, True),
+    "vip.126.com": ("smtp.vip.126.com", 465, True),
+    "yeah.net": ("smtp.yeah.net", 465, True),
+    "188.com": ("smtp.188.com", 465, True),
+    "icloud.com": ("smtp.mail.me.com", 587, False),
+    "me.com": ("smtp.mail.me.com", 587, False),
 }
 
 KEY_PATH = os.path.join(BASE, "secret.key")
@@ -101,10 +122,169 @@ def decrypt_secret(stored):
 def load_accounts():
     conn = db()
     rows = conn.execute(
-        "SELECT name,label,host,user,password FROM accounts ORDER BY id").fetchall()
+        "SELECT name,label,host,user,password,auth,client_id"
+        " FROM accounts ORDER BY id").fetchall()
     conn.close()
     return [{"name": r[0], "label": r[1], "host": r[2], "user": r[3],
-             "password": decrypt_secret(r[4])} for r in rows]
+             "password": decrypt_secret(r[4]), "auth": r[5] or "password",
+             "client_id": r[6] or ""} for r in rows]
+
+
+# --- Outlook / Microsoft OAuth2（IMAP 密码登录已被微软停用） ---
+# 用 Microsoft Graph 收发 Outlook 邮件，不走 IMAP：新号 IMAP 开关
+# 没开/没生效时 IMAP 报 authenticated but not connected，Graph 不受影响。
+MS_SCOPE = ("https://graph.microsoft.com/Mail.Read "
+            "https://graph.microsoft.com/Mail.Send offline_access")
+MS_GRAPH_SCOPE = MS_SCOPE
+MS_BASE = "https://login.microsoftonline.com/consumers/oauth2/v2.0"
+oauth_pending = {}
+
+
+def ms_post(path, params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(MS_BASE + path, data=data)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return json.loads(e.read().decode() or "{}")
+
+
+def ms_refresh(acct, scope="https://outlook.office.com/IMAP.AccessAsUser.All offline_access"):
+    """用 refresh token 换 access token，轮换后的 refresh token 存回 DB。
+    收信只请求 IMAP 范围，避免旧授权（未含发信权限）连收信也失败。"""
+    tok = ms_post("/token", {
+        "client_id": acct["client_id"], "grant_type": "refresh_token",
+        "refresh_token": acct["password"], "scope": scope})
+    if "access_token" not in tok:
+        raise RuntimeError("Outlook 授权已失效，请删除后重新添加："
+                           + str(tok.get("error_description", tok))[:200])
+    new_refresh = tok.get("refresh_token")
+    if new_refresh and new_refresh != acct["password"]:
+        conn = db()
+        conn.execute("UPDATE accounts SET password=? WHERE name=?",
+                     (encrypt_secret(new_refresh), acct["name"]))
+        conn.commit()
+        conn.close()
+    return tok["access_token"]
+
+
+def imap_xoauth2(imap, user, access_token):
+    auth = f"user={user}\x01auth=Bearer {access_token}\x01\x01".encode()
+    imap.authenticate("XOAUTH2", lambda _: auth)
+
+
+def graph_req(access_token, path, payload=None):
+    req = urllib.request.Request(
+        "https://graph.microsoft.com/v1.0" + path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Authorization": "Bearer " + access_token,
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Graph 请求失败 {e.code}: "
+                           + e.read().decode(errors="replace")[:300])
+
+
+def fetch_graph(acct, conn):
+    """Outlook OAuth 账号走 Graph 收所有文件夹，不依赖 IMAP 开关。"""
+    token = ms_refresh(acct, MS_GRAPH_SCOPE)
+    known = {r[0] for r in conn.execute(
+        "SELECT uid FROM mails WHERE account=?", (acct["name"],))}
+    known |= {r[0] for r in conn.execute(
+        "SELECT uid FROM deleted_mails WHERE account=?", (acct["name"],))}
+    folders = graph_req(token, "/me/mailFolders?$top=50").get("value", [])
+    new = 0
+    for folder in folders:
+        fname = folder.get("displayName") or folder["id"]
+        limit = 50 if fname.lower() in ("inbox", "收件箱") else 30
+        q = urllib.parse.urlencode({
+            "$top": limit, "$orderby": "receivedDateTime desc",
+            "$select": "id,subject,from,receivedDateTime,body"})
+        msgs = graph_req(
+            token, f"/me/mailFolders/{folder['id']}/messages?{q}").get("value", [])
+        for m in msgs:
+            uid_s = "graph:" + m["id"]
+            if uid_s in known:
+                continue
+            frm = (m.get("from") or {}).get("emailAddress") or {}
+            sender = frm.get("name") or ""
+            if frm.get("address"):
+                sender = f"{sender} <{frm['address']}>" if sender else frm["address"]
+            try:
+                date = datetime.strptime(
+                    m["receivedDateTime"], "%Y-%m-%dT%H:%M:%SZ") + timedelta(hours=8)
+                date = date.strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                date = m.get("receivedDateTime", "")
+            body = (m.get("body") or {}).get("content") or "(无正文)"
+            is_html = 1 if (m.get("body") or {}).get("contentType") == "html" else 0
+            conn.execute(
+                "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (acct["name"], uid_s, sender, m.get("subject") or "(无主题)",
+                 date, body, is_html,
+                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"), fname))
+            known.add(uid_s)
+            new += 1
+        conn.commit()
+    return new
+
+
+def send_mail(acct, to, subject, body):
+    if acct.get("auth") == "oauth":
+        try:
+            token = ms_refresh(acct, MS_GRAPH_SCOPE)
+        except RuntimeError as e:
+            if "unauthorized" not in str(e) and "AADSTS" not in str(e):
+                raise
+            token = None  # 旧授权没 Graph 权限，走下面 SMTP
+        if token:
+            graph_req(token, "/me/sendMail", {"message": {
+                "subject": subject,
+                "body": {"contentType": "Text", "content": body},
+                "toRecipients": [{"emailAddress": {"address": a.strip()}}
+                                 for a in to.split(",") if a.strip()]}})
+            return
+    domain = acct["user"].rsplit("@", 1)[-1].lower()
+    if domain not in SMTP_HOSTS:
+        raise RuntimeError(f"不知道 {domain} 的 SMTP 服务器")
+    host, port, use_ssl = SMTP_HOSTS[domain]
+    msg = EmailMessage()
+    msg["From"] = acct["user"]
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    if use_ssl:
+        smtp = smtplib.SMTP_SSL(host, port, timeout=30)
+    else:
+        smtp = smtplib.SMTP(host, port, timeout=30)
+        smtp.ehlo()
+        smtp.starttls()
+        smtp.ehlo()  # TLS 后必须重新 EHLO，否则 Outlook 报 Send hello first
+    try:
+        if acct.get("auth") == "oauth":
+            token = ms_refresh(
+                acct, "https://outlook.office.com/SMTP.Send offline_access")
+            auth = base64.b64encode(
+                f"user={acct['user']}\x01auth=Bearer {token}\x01\x01".encode()
+            ).decode()
+            code, resp = smtp.docmd("AUTH", "XOAUTH2 " + auth)
+            if code != 235:
+                raise RuntimeError(
+                    "Outlook 发信授权失败（可能需要删除后重新添加授权，"
+                    f"新授权包含发信权限）：{code} {resp.decode(errors='replace')[:200]}")
+        else:
+            smtp.login(acct["user"], acct["password"])
+        smtp.send_message(msg)
+    finally:
+        try:
+            smtp.quit()
+        except Exception:
+            pass
 WEB_PASSWORD = CFG["web_password"]
 PORT = int(CFG.get("port", 8765))
 POLL_SECONDS = int(CFG.get("poll_seconds", 60))
@@ -117,7 +297,7 @@ last_fetch = {"time": None, "result": "尚未收取"}
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS mails(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +323,14 @@ def db():
         if stored and not stored.startswith("enc:v1:"):
             conn.execute("UPDATE accounts SET password=? WHERE id=?",
                          (encrypt_secret(stored), row_id))
+    acols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
+    if "auth" not in acols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN auth TEXT DEFAULT 'password'")
+    if "client_id" not in acols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN client_id TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS deleted_mails("
+        "account TEXT, uid TEXT, PRIMARY KEY(account, uid))")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(mails)")]
     if "translated" not in cols:
         conn.execute("ALTER TABLE mails ADD COLUMN translated TEXT")
@@ -150,6 +338,10 @@ def db():
         conn.execute("ALTER TABLE mails ADD COLUMN is_read INTEGER DEFAULT 0")
     if "starred" not in cols:
         conn.execute("ALTER TABLE mails ADD COLUMN starred INTEGER DEFAULT 0")
+    if "folder" not in cols:
+        conn.execute("ALTER TABLE mails ADD COLUMN folder TEXT DEFAULT 'INBOX'")
+    if "msgid" not in cols:
+        conn.execute("ALTER TABLE mails ADD COLUMN msgid TEXT")
     conn.commit()
     return conn
 
@@ -205,44 +397,121 @@ def imap_id(imap):
     except Exception:
         pass
 
+def decode_folder(name):
+    """IMAP 文件夹名是 modified UTF-7（如 &UXZO1mWHTvZZOQ- = 收件箱）。"""
+    out, i = [], 0
+    while i < len(name):
+        if name[i] == "&":
+            j = name.find("-", i)
+            if j == -1:
+                out.append(name[i:]); break
+            chunk = name[i + 1:j]
+            if not chunk:
+                out.append("&")
+            else:
+                b64 = chunk.replace(",", "/")
+                b64 += "=" * (-len(b64) % 4)
+                try:
+                    out.append(base64.b64decode(b64).decode("utf-16-be"))
+                except Exception:
+                    out.append(name[i:j + 1])
+            i = j + 1
+        else:
+            out.append(name[i]); i += 1
+    return "".join(out)
+
+
 def fetch_account(acct, conn):
+    if acct.get("auth") == "oauth":
+        try:
+            return fetch_graph(acct, conn)
+        except RuntimeError as e:
+            # 旧授权只有 IMAP 范围、没有 Graph 权限时退回 IMAP 收取；
+            # 重新授权一次（新范围）后自动走 Graph。
+            if "unauthorized" not in str(e) and "AADSTS" not in str(e):
+                raise
     new = 0
     imap = imaplib.IMAP4_SSL(acct["host"], 993, timeout=30)
     try:
         imap_id(imap)
-        imap.login(acct["user"], acct["password"])
+        if acct.get("auth") == "oauth":
+            imap_xoauth2(imap, acct["user"], ms_refresh(acct))
+        else:
+            imap.login(acct["user"], acct["password"])
         imap_id(imap)
-        typ, _ = imap.select("INBOX", readonly=True)
-        if typ != "OK":
-            raise RuntimeError("打开收件箱失败")
-        # Only look at the most recent 50 messages each round.
-        status, data = imap.uid("search", None, "ALL")
-        if status != "OK":
-            return 0
-        uids = data[0].split()[-50:]
+        # 所有文件夹（收件箱、垃圾箱、已发送等），跳过 All Mail 避免重复
+        folders = ["INBOX"]
+        try:
+            typ, lst = imap.list()
+            if typ == "OK" and lst:
+                for item in lst:
+                    line = item.decode(errors="replace") if isinstance(item, bytes) else str(item)
+                    if "\\Noselect" in line or "\\All" in line:
+                        continue
+                    m = re.search(r'"([^"]+)"\s*$', line) or re.search(r'(\S+)\s*$', line)
+                    if m:
+                        # LIST 常返回 Inbox/收件箱，与写死的 INBOX 是同一个
+                        # 文件夹，大小写不同导致每封邮件收两遍，这里去重。
+                        decoded = decode_folder(m.group(1)).strip().lower()
+                        # Inbox/收件箱与 INBOX 同一文件夹；QQ 的「其他文件夹」
+                        # 是收件箱镜像，都会让每封邮件收两遍。
+                        if decoded in ("inbox", "收件箱", "其他文件夹"):
+                            continue
+                        if m.group(1) not in folders:
+                            folders.append(m.group(1))
+        except Exception:
+            pass
         known = {r[0] for r in conn.execute(
             "SELECT uid FROM mails WHERE account=?", (acct["name"],))}
-        for uid in uids:
-            uid_s = uid.decode()
-            if uid_s in known:
-                continue
-            status, msg_data = imap.uid("fetch", uid, "(RFC822)")
-            if status != "OK" or not msg_data or msg_data[0] is None:
-                continue
-            msg = email.message_from_bytes(msg_data[0][1])
-            body, is_html = extract_body(msg)
+        known |= {r[0] for r in conn.execute(
+            "SELECT uid FROM deleted_mails WHERE account=?", (acct["name"],))}
+        known_msgids = {r[0] for r in conn.execute(
+            "SELECT msgid FROM mails WHERE account=? AND msgid IS NOT NULL",
+            (acct["name"],))}
+        for folder in folders:
             try:
-                date = parsedate_to_datetime(msg.get("Date", "")).strftime("%Y-%m-%d %H:%M")
+                typ, _ = imap.select(f'"{folder}"', readonly=True)
             except Exception:
-                date = msg.get("Date", "")
-            conn.execute(
-                "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at)"
-                " VALUES(?,?,?,?,?,?,?,?)",
-                (acct["name"], uid_s, decode_str(msg.get("From", "")),
-                 decode_str(msg.get("Subject", "(无主题)")), date, body, is_html,
-                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-            new += 1
-        conn.commit()
+                continue
+            if typ != "OK":
+                continue
+            # Only look at the most recent 50 messages per folder each round.
+            status, data = imap.uid("search", None, "ALL")
+            if status != "OK" or not data or not data[0]:
+                continue
+            limit = 50 if folder == "INBOX" else 30
+            for uid in data[0].split()[-limit:]:
+                # 非收件箱 UID 加文件夹前缀，避免各文件夹 UID 撞号
+                uid_s = uid.decode() if folder == "INBOX" else f"{folder}:{uid.decode()}"
+                if uid_s in known:
+                    continue
+                status, msg_data = imap.uid("fetch", uid, "(RFC822)")
+                if status != "OK" or not msg_data or msg_data[0] is None:
+                    continue
+                msg = email.message_from_bytes(msg_data[0][1])
+                msgid = (msg.get("Message-ID") or "").strip()
+                if msgid and msgid in known_msgids:
+                    continue
+                body, is_html = extract_body(msg)
+                try:
+                    dt = parsedate_to_datetime(msg.get("Date", ""))
+                    if dt.tzinfo is not None:
+                        dt = dt.astimezone(timezone(timedelta(hours=8)))
+                    date = dt.strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    date = msg.get("Date", "")
+                conn.execute(
+                    "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder,msgid)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (acct["name"], uid_s, decode_str(msg.get("From", "")),
+                     decode_str(msg.get("Subject", "(无主题)")), date, body, is_html,
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                     decode_folder(folder), msgid or None))
+                known.add(uid_s)
+                if msgid:
+                    known_msgids.add(msgid)
+                new += 1
+            conn.commit()
     finally:
         try:
             imap.logout()
@@ -255,17 +524,22 @@ def fetch_all(only=None):
     if not fetch_lock.acquire(blocking=False):
         return "正在收取中"
     try:
-        conn = db()
-        results = []
-        for acct in load_accounts():
-            if only and acct["name"] != only and acct["user"] != only:
-                continue
+        accts = [a for a in load_accounts()
+                 if not only or a["name"] == only or a["user"] == only]
+
+        def run(acct):
+            conn = db()
             try:
-                n = fetch_account(acct, conn)
-                results.append(f"{acct['name']} +{n}")
+                return f"{acct['name']} +{fetch_account(acct, conn)}"
             except Exception as e:
-                results.append(f"{acct['name']} 失败: {e}")
-        conn.close()
+                return f"{acct['name']} 失败: {e}"
+            finally:
+                conn.close()
+
+        from concurrent.futures import ThreadPoolExecutor
+        # 最多 10 个邮箱同时收取（用户 2026-12-17 要求），其余排队
+        with ThreadPoolExecutor(max_workers=max(1, min(10, len(accts)))) as pool:
+            results = list(pool.map(run, accts))
         last_fetch["time"] = datetime.now().strftime("%H:%M:%S")
         last_fetch["result"] = "，".join(results)
         return last_fetch["result"]
@@ -317,6 +591,75 @@ def translate_text(text, target="zh-CN"):
     return "\n".join(out)
 
 
+
+def oauth_poll(pid):
+    """后台轮询微软授权结果并保存账号，不依赖等待页一直开着。
+
+    旧版只在浏览器刷新 /oauth/check 时才向微软换 token，用户切到别的
+    页面/点了侧边栏表单，授权结果就没人取，账号永远加不上。
+    """
+    pend = oauth_pending.get(pid)
+    if not pend:
+        return
+    interval = max(5, int(pend.get("interval", 5)))
+    while time.time() < pend["expires"]:
+        time.sleep(interval)
+        try:
+            tok = ms_post("/token", {
+                "client_id": pend["client_id"],
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "device_code": pend["device_code"]})
+        except Exception:
+            continue  # 网络抖动，下轮再试
+        err = tok.get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5
+            continue
+        if "refresh_token" not in tok:
+            pend["status"] = "error"
+            pend["message"] = "授权失败：" + str(
+                tok.get("error_description", tok))[:300]
+            return
+        try:
+            graph_req(tok["access_token"], "/me/messages?$top=1&$select=id")
+        except Exception as e:
+            pend["status"] = "error"
+            pend["message"] = (f"授权成功但读取邮箱失败，未保存：{e}"
+                               "请确认微软页面登录的就是这个邮箱。")
+            return
+        conn = db()
+        existing = conn.execute(
+            "SELECT name FROM accounts WHERE user=? AND auth='oauth'",
+            (pend["user"],)).fetchone()
+        if existing:  # 重新授权：更新已有账号，不建重复账号
+            name = existing[0]
+            conn.execute(
+                "UPDATE accounts SET label=?, password=?, client_id=? WHERE name=?",
+                (pend["label"], encrypt_secret(tok["refresh_token"]),
+                 pend["client_id"], name))
+        else:
+            name, suffix = pend["label"], 2
+            while conn.execute("SELECT 1 FROM accounts WHERE name=?",
+                               (name,)).fetchone():
+                name = f"{pend['label']}{suffix}"
+                suffix += 1
+            conn.execute(
+                "INSERT INTO accounts(name,label,host,user,password,auth,client_id)"
+                " VALUES(?,?,?,?,?,'oauth',?)",
+                (name, pend["label"], "outlook.office365.com", pend["user"],
+                 encrypt_secret(tok["refresh_token"]), pend["client_id"]))
+        conn.commit()
+        conn.close()
+        pend["name"] = name
+        pend["status"] = "done"
+        threading.Thread(target=fetch_all, daemon=True).start()
+        return
+    pend["status"] = "error"
+    pend["message"] = "授权已过期，请重新添加 Outlook。"
+
+
 def poll_loop():
     while True:
         fetch_all()
@@ -352,9 +695,10 @@ aside a:hover{{background:#e9eef6}}
 aside a.on{{background:#d3e3fd;font-weight:600;color:#041e49}}
 aside .cnt{{color:#5f6368;font-size:12px}}
 aside .acct{{display:flex;align-items:center}}
-aside .ops{{display:none;align-items:center}}
-aside .acct.show-ops .ops{{display:flex}}
-aside .acct a{{flex:1}}
+aside .ops{{display:none;align-items:center;flex:none}}
+aside .acct.show-ops .ops,aside .acct:hover .ops{{display:flex}}
+aside .acct a{{flex:1;min-width:0;margin-right:0}}
+aside .acct a span:first-child{{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 main{{flex:1;min-width:0;background:#fff;border-radius:16px;margin-bottom:16px;
 box-shadow:0 1px 2px rgba(60,64,67,.12);overflow:hidden}}
 .toolbar{{display:flex;gap:10px;align-items:center;padding:10px 16px;
@@ -436,13 +780,19 @@ border-radius:8px;font-size:13.5px}}
 <button type="button" class="burger" onclick="document.body.classList.toggle('drawer')">☰</button>
 <input name="q" placeholder="搜索邮件" value="{q}">
 <span id="status" class="status">{status}</span></form>
-<button onclick="fetchNow(this,'{cur_account}')">⟳ 立即收取</button><button onclick="fetchNow(this,'')" style="background:#e8f0fe;color:#0b57d0">全部收取</button></header>
+<button onclick="location.href='/compose?account='+encodeURIComponent('{cur_account}')">✎ 写邮件</button><button onclick="fetchNow(this,'{cur_account}')">⟳ 立即收取</button><button onclick="fetchNow(this,'')" style="background:#e8f0fe;color:#0b57d0">全部收取</button></header>
 <div class="overlay" onclick="document.body.classList.remove('drawer')"></div>
 <div class="layout"><aside>{sidebar}</aside><main>{content}</main></div>
 <script>
 async function fetchNow(btn,acct){{btn.disabled=true;btn.textContent='收取中…';
  const r=await fetch('/fetch'+(acct?'?account='+encodeURIComponent(acct):''),{{method:'POST'}});const t=await r.text();
  document.getElementById('status').textContent=t;location.reload();}}
+function toggleAll(cb){{document.querySelectorAll('.sel').forEach(function(x){{x.checked=cb.checked;}});}}
+async function deleteSel(){{const ids=[...document.querySelectorAll('.sel:checked')].map(x=>x.value);
+ if(!ids.length){{alert('先勾选要删除的邮件');return;}}
+ if(!confirm('删除选中的 '+ids.length+' 封邮件？'))return;
+ const body=new URLSearchParams({{ids:ids.join(',')}});
+ await fetch('/delete',{{method:'POST',body:body}});location.reload();}}
 async function starNow(btn,id){{const r=await fetch('/star?id='+id,{{method:'POST'}});
  const t=await r.text();btn.textContent=t==='1'?'★':'☆';btn.classList.toggle('on',t==='1');}}
 async function renameAcct(name,label){{const v=prompt('邮箱名称',label);
@@ -455,6 +805,14 @@ document.querySelectorAll('aside .acct').forEach(function(row){{
   clearTimeout(timer);timer=setTimeout(function(){{location.href=link.href;}},260);}});
  row.addEventListener('dblclick',function(e){{e.preventDefault();clearTimeout(timer);
   row.classList.toggle('show-ops');}});}});
+document.querySelectorAll('details.addbox').forEach(function(d,i){{
+ if(sessionStorage.getItem('addbox'+i)==='1')d.open=true;
+ d.addEventListener('toggle',function(){{
+  sessionStorage.setItem('addbox'+i,d.open?'1':'0');}});
+ d.querySelectorAll('input').forEach(function(inp,j){{
+  const k='addbox'+i+'-'+j,v=sessionStorage.getItem(k);
+  if(v&&!inp.value)inp.value=v;
+  inp.addEventListener('input',function(){{sessionStorage.setItem(k,inp.value);}});}});}});
 let translated=false;
 async function translateNow(btn,id){{const box=document.getElementById('body');
  if(translated){{box.innerHTML=box.dataset.orig;translated=false;btn.textContent='🌐 翻译成中文';return;}}
@@ -511,6 +869,15 @@ class Handler(BaseHTTPRequestHandler):
             '<input name="password" type="password" placeholder="应用密码" required>'
             '<input name="host" placeholder="IMAP 服务器（可空，自动识别）">'
             '<button type="submit">添加并收取</button>'
+            '</form></details>'
+            '<details class="addbox">'
+            '<summary style="cursor:pointer;font-weight:600;font-size:14px">'
+            '＋ 添加 Outlook（OAuth）</summary>'
+            '<form method="post" action="/accounts/add_outlook">'
+            '<input name="label" placeholder="名称（如 Outlook）" required>'
+            '<input name="user" placeholder="Outlook/Hotmail 邮箱地址" required>'
+            '<input name="client_id" placeholder="微软应用 client_id" required>'
+            '<button type="submit">开始微软授权</button>'
             '</form></details>')
         return '<div class="box">' + "".join(items) + "</div>" + form
 
@@ -539,6 +906,61 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         status_line = f"上次收取 {last_fetch['time'] or '-'}：{last_fetch['result']}（每 {POLL_SECONDS} 秒自动收取）"
+        if parsed.path == "/oauth/check":
+            pid = parse_qs(parsed.query).get("id", [""])[0]
+            pend = oauth_pending.get(pid)
+            if not pend:
+                self.send_html('<p>授权已过期，请重新添加 Outlook。'
+                               '<a href="/">返回</a></p>', "", "")
+                return
+            if pend.get("status") == "done":
+                name = pend.get("name", "")
+                oauth_pending.pop(pid, None)
+                self.send_response(302)
+                self.send_header("Location", "/?account=" + urllib.parse.quote(name))
+                self.end_headers()
+                return
+            if pend.get("status") in ("error", "saved_imap_off"):
+                msg = pend.get("message", "授权失败")
+                oauth_pending.pop(pid, None)
+                self.send_html('<p>' + html.escape(msg)
+                               + '<br><a href="/">返回</a></p>', "", "")
+                return
+            self.send_html(
+                '<meta http-equiv="refresh" content="5">'
+                '<p>等待微软授权中…请在微软页面输入代码 '
+                f'<b style="font-size:22px">{html.escape(pend["user_code"])}</b>'
+                f' 并登录 {html.escape(pend["user"])}，完成后本页自动跳转。</p>'
+                '<p>服务器在后台等授权结果，这个页面关掉也没关系，'
+                '授权成功后刷新首页左侧就会出现该邮箱。</p>',
+                "", "")
+            return
+        if parsed.path == "/compose":
+            cur = parse_qs(parsed.query).get("account", [""])[0]
+            opts = "".join(
+                f'<option value="{html.escape(a["name"], quote=True)}"'
+                f'{" selected" if a["name"] == cur or a["user"] == cur else ""}>'
+                f'{html.escape(a["user"])}</option>'
+                for a in load_accounts())
+            self.send_html(
+                '<div class="detail" style="padding:18px">'
+                '<h2>写邮件</h2>'
+                '<form method="post" action="/send">'
+                f'<p>发件邮箱<br><select name="account" style="width:100%;padding:10px;'
+                f'font-size:15px;border:1px solid #ccc;border-radius:8px">{opts}</select></p>'
+                '<p>收件人<br><input name="to" required placeholder="对方邮箱，多个用逗号分隔" '
+                'style="width:100%;padding:10px;font-size:15px;border:1px solid #ccc;'
+                'border-radius:8px;box-sizing:border-box"></p>'
+                '<p>主题<br><input name="subject" required '
+                'style="width:100%;padding:10px;font-size:15px;border:1px solid #ccc;'
+                'border-radius:8px;box-sizing:border-box"></p>'
+                '<p>正文<br><textarea name="body" rows="12" required '
+                'style="width:100%;padding:10px;font-size:15px;border:1px solid #ccc;'
+                'border-radius:8px;box-sizing:border-box"></textarea></p>'
+                '<button type="submit">发送</button> '
+                '<a href="/">取消</a></form></div>',
+                status_line, self.sidebar_html(cur))
+            return
         conn = db()
         if parsed.path == "/mail":
             mid = parse_qs(parsed.query).get("id", [""])[0]
@@ -555,12 +977,53 @@ class Handler(BaseHTTPRequestHandler):
                 return
             account, sender, subject, date, body, is_html = row
             if is_html:
-                body_html = ('<iframe id="mailframe" sandbox="allow-same-origin" '
+                # 邮件里的链接在新标签页打开，避免验证页被关在 iframe 里
+                # （sandbox 禁脚本，Oracle 等注册页会报需要 JavaScript）
+                inject = ('<base target="_blank"><style>'
+                          'html,body{margin:0;padding:0;max-width:100%}'
+                          'img{max-width:100%!important;height:auto!important}'
+                          'table{max-width:100%!important}'
+                          'td,th{word-break:break-word}'
+                          'a img{border:0}'
+                          'img{font-size:16px;color:#1a73e8}'
+                          '</style>')
+                framed = re.sub(r'(<head[^>]*>)', r'\1' + inject,
+                                body, count=1, flags=re.I)
+                if framed == body:
+                    framed = inject + body
+                def _img_label(m):
+                    tag = m.group(0)
+                    alt = re.search(r'alt=["\']([^"\']+)["\']', tag, re.I)
+                    return tag + ('<span style="display:inline-block;padding:10px 18px;'
+                                  'background:#1a73e8;color:#fff;border-radius:6px;'
+                                  'font-size:15px">' + html.escape(alt.group(1)) + '</span>'
+                                  if alt and alt.group(1).strip() else '')
+                framed = re.sub(r'<img[^>]*>', _img_label, framed, flags=re.I)
+                body_html = ('<iframe id="mailframe" '
+                             'sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" '
                              'style="width:100%;border:0;min-height:300px" '
-                             'srcdoc="' + html.escape(body, quote=True) + '"></iframe>'
+                             'srcdoc="' + html.escape(framed, quote=True) + '"></iframe>'
                              '<script>document.getElementById("mailframe").onload=function(){'
                              'try{this.style.height=(this.contentDocument.body.scrollHeight+30)+"px";}'
                              'catch(e){}};</script>')
+                # 兜底：把正文里的链接列出来，按钮点不动时也能直接打开
+                seen_links, link_items = set(), []
+                for m in re.finditer(
+                        r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>',
+                        body, re.S | re.I):
+                    url = html.unescape(m.group(1))
+                    if url in seen_links:
+                        continue
+                    seen_links.add(url)
+                    label = re.sub(r'<[^>]+>', '', m.group(2)).strip()
+                    label = html.unescape(label) or urllib.parse.urlparse(url).netloc
+                    link_items.append(
+                        f'<div style="margin:6px 0"><a href="{html.escape(url, quote=True)}" '
+                        f'target="_blank" rel="noopener">{html.escape(label[:80])}</a></div>')
+                if link_items:
+                    body_html += ('<div style="margin-top:16px;padding-top:12px;'
+                                  'border-top:1px solid #e0e0e0;font-size:14px">'
+                                  '<b>邮件中的链接</b>' + ''.join(link_items) + '</div>')
             else:
                 body_html = html.escape(body)
             initial = html.escape((sender.strip()[:1] or "?").upper())
@@ -579,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         account_filter = parse_qs(parsed.query).get("account", [""])[0]
         q = parse_qs(parsed.query).get("q", [""])[0].strip()
-        sql = ("SELECT id,account,sender,subject,date,body,is_html,is_read,starred"
+        sql = ("SELECT id,account,sender,subject,date,body,is_html,is_read,starred,folder"
                " FROM mails WHERE 1=1")
         params = []
         if account_filter:
@@ -588,7 +1051,7 @@ class Handler(BaseHTTPRequestHandler):
         if q:
             sql += " AND (sender LIKE ? OR subject LIKE ? OR body LIKE ?)"
             params += [f"%{q}%"] * 3
-        sql += " ORDER BY id DESC LIMIT 200"
+        sql += " ORDER BY date DESC, id DESC LIMIT 200"
         rows = conn.execute(sql, params).fetchall()
         conn.close()
         if q:
@@ -602,7 +1065,10 @@ class Handler(BaseHTTPRequestHandler):
             title = f'{html.escape(account_filter)} 收件箱 · {len(rows)} 封'
         else:
             title = f'所有收件箱 · {len(rows)} 封'
-        toolbar = (f'<div class="toolbar"><span>{title}</span>'
+        toolbar = (f'<div class="toolbar"><label style="display:flex;align-items:center;gap:4px">'
+                   f'<input type="checkbox" id="selall" onclick="toggleAll(this)">全选</label>'
+                   f'<span>{title}</span>'
+                   f'<button id="delbtn" onclick="deleteSel()" style="background:#fce8e6;color:#c5221f">🗑 删除选中</button>'
                    f'<span style="margin-left:auto">每 {POLL_SECONDS} 秒自动收取</span></div>')
         if not rows:
             hint = "没有搜到，换个关键词试试。" if q else "还没有邮件，点上面「立即收取」试试。"
@@ -618,14 +1084,18 @@ class Handler(BaseHTTPRequestHandler):
                 dot = "" if r[7] else '<span class="dot"></span>'
                 star_cls = "star on" if r[8] else "star"
                 star_ch = "★" if r[8] else "☆"
+                folder_tag = (f'<span class="tag">{html.escape(r[9])}</span>'
+                              if r[9] and r[9] != "INBOX" else "")
                 parts.append(
                     f'<div class="row {cls}" onclick="location.href=\'/mail?id={r[0]}\'">'
+                    f'<input type="checkbox" class="sel" value="{r[0]}" onclick="event.stopPropagation()" style="width:18px;height:18px;flex:none;align-self:center">'
                     f'<span class="avatar" style="background:{color}">{initial}</span>'
                     f'<div class="rmain"><div class="r1">'
                     f'<span class="from">{html.escape(sender_name)}</span>'
                     f'<span class="date">{html.escape(r[4][5:] if len(r[4]) > 10 else r[4])}</span>'
                     f'{dot}</div>'
                     f'<div class="r2"><span class="tag">{html.escape(r[1])}</span>'
+                    f'{folder_tag}'
                     f'<span class="subj">{html.escape(r[3])}</span></div>'
                     f'<div class="r3">{html.escape(snippet)}</div></div>'
                     f'<button class="{star_cls}" onclick="event.stopPropagation();'
@@ -648,6 +1118,86 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_html('<p style="text-align:center;margin-top:80px">密码不对 '
                                '<a href="/login">重试</a></p>')
+            return
+        if self.path == "/send":
+            if not self.authed():
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                self.end_headers()
+                return
+            form = parse_qs(data)
+            name = form.get("account", [""])[0]
+            to = form.get("to", [""])[0].strip()
+            subject = form.get("subject", [""])[0].strip()
+            body = form.get("body", [""])[0]
+            acct = next((a for a in load_accounts() if a["name"] == name), None)
+            if not (acct and to and subject):
+                self.send_html('<p>信息不全。<a href="/compose">返回</a></p>',
+                               "", self.sidebar_html())
+                return
+            try:
+                send_mail(acct, to, subject, body)
+            except Exception as e:
+                self.send_html(
+                    f'<p>发送失败：{html.escape(str(e))[:400]}<br>'
+                    '<a href="/compose">返回重试</a></p>',
+                    "", self.sidebar_html(name))
+                return
+            self.send_html(
+                f'<p>已从 {html.escape(acct["user"])} 发送到 {html.escape(to)}。'
+                '<a href="/">返回收件箱</a></p>', "", self.sidebar_html(name))
+            return
+        if self.path == "/accounts/add_outlook":
+            if not self.authed():
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                self.end_headers()
+                return
+            form = parse_qs(data)
+            label = form.get("label", [""])[0].strip()
+            user = form.get("user", [""])[0].strip()
+            client_id = form.get("client_id", [""])[0].strip()
+            if not (label and user and client_id):
+                self.send_html('<p>信息不全。<a href="/">返回</a></p>',
+                               "", self.sidebar_html())
+                return
+            dc = ms_post("/devicecode", {"client_id": client_id,
+                                         "scope": MS_SCOPE})
+            if "device_code" not in dc:
+                self.send_html(
+                    '<p>向微软申请授权码失败：' + html.escape(
+                        str(dc.get("error_description", dc)))[:300]
+                    + '<br>检查 client_id 是否正确、应用是否开启了'
+                    '「允许公共客户端流」。<a href="/">返回</a></p>',
+                    "", self.sidebar_html())
+                return
+            pid = os.urandom(16).hex()
+            oauth_pending[pid] = {
+                "label": label, "user": user, "client_id": client_id,
+                "device_code": dc["device_code"], "user_code": dc["user_code"],
+                "interval": int(dc.get("interval", 5)),
+                "status": "waiting",
+                "expires": time.time() + int(dc.get("expires_in", 900))}
+            threading.Thread(target=oauth_poll, args=(pid,),
+                             daemon=True).start()
+            verify_url = dc.get("verification_uri",
+                                "https://www.microsoft.com/link")
+            # 本页不自动刷新/跳转，免得还没点微软链接页面就变了；
+            # 服务器后台轮询授权结果，授权完点下面链接查看即可。
+            self.send_html(
+                '<p>打开微软授权页，输入代码并登录 '
+                f'{html.escape(user)}：</p>'
+                f'<p><a href="{html.escape(verify_url, quote=True)}" '
+                f'target="_blank" rel="noopener" '
+                f'style="font-size:18px">{html.escape(verify_url)}</a></p>'
+                f'<p style="font-size:28px;letter-spacing:2px">'
+                f'<b>{html.escape(dc["user_code"])}</b></p>'
+                '<p>代码有效期约 15 分钟，本页不会自动跳转。'
+                '在微软页面点「接受」后，再点下面这个链接：</p>'
+                f'<p><a href="/oauth/check?id={pid}">已完成授权，查看结果</a></p>'
+                '<p>服务器在后台等结果，关掉本页也没关系，'
+                '授权成功后刷新首页左侧就会出现该邮箱。</p>',
+                "", "")
             return
         if self.path in ("/accounts/add", "/accounts/delete", "/accounts/rename"):
             if not self.authed():
@@ -680,6 +1230,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             label = form.get("label", [""])[0].strip()
             user = form.get("user", [""])[0].strip()
+            if user.rsplit("@", 1)[-1].lower() in (
+                    "outlook.com", "hotmail.com", "live.com", "msn.com",
+                    "outlook.jp", "hotmail.co.jp"):
+                conn.close()
+                self.send_html(
+                    '<p>Outlook/Hotmail 不能用应用密码添加（微软已停用密码登录）。'
+                    '请用左侧最下面的「＋ 添加 Outlook（OAuth）」表单添加。'
+                    '<a href="/">返回</a></p>', "", self.sidebar_html())
+                return
             password = "".join(form.get("password", [""])[0].split())
             host = form.get("host", [""])[0].strip()
             if not host:
@@ -734,6 +1293,32 @@ class Handler(BaseHTTPRequestHandler):
                                (mid,)).fetchone()
             conn.close()
             payload = str(row[0] if row else 0).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if urlparse(self.path).path == "/delete":
+            if not self.authed():
+                self.send_response(401)
+                self.end_headers()
+                return
+            ids = [i for i in parse_qs(data).get("ids", [""])[0].split(",")
+                   if i.strip().isdigit()]
+            conn = db()
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS deleted_mails("
+                "account TEXT, uid TEXT, PRIMARY KEY(account, uid))")
+            conn.executemany(
+                "INSERT OR IGNORE INTO deleted_mails(account, uid)"
+                " SELECT account, uid FROM mails WHERE id=?",
+                [(i,) for i in ids])
+            conn.executemany("DELETE FROM mails WHERE id=?",
+                             [(i,) for i in ids])
+            conn.commit()
+            conn.close()
+            payload = str(len(ids)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(payload)))
@@ -799,3 +1384,4 @@ if __name__ == "__main__":
     threading.Thread(target=poll_loop, daemon=True).start()
     print(f"mail collector on :{PORT}, polling every {POLL_SECONDS}s")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+
