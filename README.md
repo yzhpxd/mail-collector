@@ -61,8 +61,6 @@ sudo systemctl enable --now mail-collector
 ```
 
 ## 注意
-
-- 应用密码加密后存在 `mail.db` 里，解密密钥在同目录 `secret.key`；`config.json`、`mail.db`、`secret.key` 都只留在服务器本地、设 600 权限，不要提交到 Git（`.gitignore` 已排除）。密钥和密文在同一台机器，防的是 db 文件被单独拷走，防不了整台服务器被攻破
 - 翻译走免费接口，长邮件只译前约 9000 字
 - 这是个人自用小工具，没有多用户、发信等功能
 
