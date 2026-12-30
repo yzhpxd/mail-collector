@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import html
+import http.client
 import gzip
 import imaplib
 import json
@@ -140,33 +141,65 @@ MS_GRAPH_SCOPE = MS_SCOPE
 MS_BASE = "https://login.microsoftonline.com/consumers/oauth2/v2.0"
 oauth_pending = {}
 
+_token_lock = threading.Lock()
+_token_cache = {}  # (acct_name, scope) -> (access_token, expires_at)
+_graph_unsupported = set()  # acct_name known to lack Graph permission
+_graph_folder_state = {}  # (acct_name, folder_id) -> (total_count, unread_count)
+_graph_tls = threading.local()
+
+_acct_locks_guard = threading.Lock()
+_acct_locks = {}
+_imap_pool = {}  # acct_name -> (imap_conn, host, user, last_used)
+_imap_folders_cache = {}  # acct_name -> (folders_list, fetched_at)
+_imap_folder_state = {}  # (acct_name, folder) -> (uidnext, messages)
+
+
+def _get_acct_lock(name):
+    with _acct_locks_guard:
+        lk = _acct_locks.get(name)
+        if lk is None:
+            lk = threading.Lock()
+            _acct_locks[name] = lk
+        return lk
+
 
 def ms_post(path, params):
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(MS_BASE + path, data=data)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         return json.loads(e.read().decode() or "{}")
 
 
 def ms_refresh(acct, scope="https://outlook.office.com/IMAP.AccessAsUser.All offline_access"):
-    """用 refresh token 换 access token，轮换后的 refresh token 存回 DB。
-    收信只请求 IMAP 范围，避免旧授权（未含发信权限）连收信也失败。"""
+    """用 refresh token 换 access token，内存缓存未过期 token，轮换后的 refresh token 存回 DB。"""
+    cache_key = (acct["name"], scope)
+    now = time.time()
+    with _token_lock:
+        cached = _token_cache.get(cache_key)
+        if cached and cached[1] - now > 300:
+            return cached[0]
+
     tok = ms_post("/token", {
         "client_id": acct["client_id"], "grant_type": "refresh_token",
         "refresh_token": acct["password"], "scope": scope})
     if "access_token" not in tok:
         raise RuntimeError("Outlook 授权已失效，请删除后重新添加："
                            + str(tok.get("error_description", tok))[:200])
+    expires_at = now + int(tok.get("expires_in", 3600))
+    with _token_lock:
+        _token_cache[cache_key] = (tok["access_token"], expires_at)
     new_refresh = tok.get("refresh_token")
     if new_refresh and new_refresh != acct["password"]:
         conn = db()
-        conn.execute("UPDATE accounts SET password=? WHERE name=?",
-                     (encrypt_secret(new_refresh), acct["name"]))
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute("UPDATE accounts SET password=? WHERE name=?",
+                         (encrypt_secret(new_refresh), acct["name"]))
+            conn.commit()
+        finally:
+            conn.close()
     return tok["access_token"]
 
 
@@ -175,38 +208,86 @@ def imap_xoauth2(imap, user, access_token):
     imap.authenticate("XOAUTH2", lambda _: auth)
 
 
+def _get_graph_conn():
+    conn = getattr(_graph_tls, "conn", None)
+    if conn is None:
+        conn = http.client.HTTPSConnection("graph.microsoft.com", timeout=20)
+        _graph_tls.conn = conn
+    return conn
+
+
 def graph_req(access_token, path, payload=None):
-    req = urllib.request.Request(
-        "https://graph.microsoft.com/v1.0" + path,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        headers={"Authorization": "Bearer " + access_token,
-                 "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode()
+    body_bytes = json.dumps(payload).encode() if payload is not None else None
+    method = "POST" if payload is not None else "GET"
+    headers = {
+        "Authorization": "Bearer " + access_token,
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+    }
+    for attempt in range(2):
+        hconn = _get_graph_conn()
+        try:
+            hconn.request(method, "/v1.0" + path, body=body_bytes, headers=headers)
+            resp = hconn.getresponse()
+            raw = resp.read().decode(errors="replace")
+            if resp.status >= 400:
+                raise RuntimeError(f"Graph 请求失败 {resp.status}: {raw[:300]}")
             return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Graph 请求失败 {e.code}: "
-                           + e.read().decode(errors="replace")[:300])
+        except (http.client.HTTPException, OSError):
+            try:
+                hconn.close()
+            except Exception:
+                pass
+            _graph_tls.conn = None
+            if attempt == 1:
+                raise
 
 
 def fetch_graph(acct, conn):
-    """Outlook OAuth 账号走 Graph 收所有文件夹，不依赖 IMAP 开关。"""
+    """Outlook OAuth 账号走 Graph 收所有文件夹，跳过无变化文件夹并按需拉正文。"""
     token = ms_refresh(acct, MS_GRAPH_SCOPE)
     known = {r[0] for r in conn.execute(
         "SELECT uid FROM mails WHERE account=?", (acct["name"],))}
     known |= {r[0] for r in conn.execute(
         "SELECT uid FROM deleted_mails WHERE account=?", (acct["name"],))}
-    folders = graph_req(token, "/me/mailFolders?$top=50").get("value", [])
+    folders = graph_req(
+        token, "/me/mailFolders?$top=50&$select=id,displayName,totalItemCount,unreadItemCount"
+    ).get("value", [])
     new = 0
     for folder in folders:
-        fname = folder.get("displayName") or folder["id"]
+        fid = folder["id"]
+        fname = folder.get("displayName") or fid
+        total_cnt = folder.get("totalItemCount")
+        unread_cnt = folder.get("unreadItemCount")
+        fkey = (acct["name"], fid)
+        if total_cnt == 0:
+            _graph_folder_state[fkey] = (0, 0)
+            continue
+        if fkey in _graph_folder_state and _graph_folder_state[fkey] == (total_cnt, unread_cnt):
+            continue
+
         limit = 50 if fname.lower() in ("inbox", "收件箱") else 30
-        q = urllib.parse.urlencode({
-            "$top": limit, "$orderby": "receivedDateTime desc",
-            "$select": "id,subject,from,receivedDateTime,body"})
-        msgs = graph_req(
-            token, f"/me/mailFolders/{folder['id']}/messages?{q}").get("value", [])
+        q_ids = urllib.parse.urlencode({
+            "$top": limit, "$orderby": "receivedDateTime desc", "$select": "id"})
+        id_rows = graph_req(
+            token, f"/me/mailFolders/{fid}/messages?{q_ids}").get("value", [])
+        missing_ids = [m["id"] for m in id_rows if ("graph:" + m["id"]) not in known]
+        if not missing_ids:
+            _graph_folder_state[fkey] = (total_cnt, unread_cnt)
+            continue
+
+        if len(missing_ids) <= 3:
+            msgs = [
+                graph_req(token, f"/me/messages/{mid}?$select=id,subject,from,receivedDateTime,body")
+                for mid in missing_ids
+            ]
+        else:
+            q = urllib.parse.urlencode({
+                "$top": limit, "$orderby": "receivedDateTime desc",
+                "$select": "id,subject,from,receivedDateTime,body"})
+            msgs = graph_req(
+                token, f"/me/mailFolders/{fid}/messages?{q}").get("value", [])
+
         for m in msgs:
             uid_s = "graph:" + m["id"]
             if uid_s in known:
@@ -222,7 +303,7 @@ def fetch_graph(acct, conn):
             except Exception:
                 date = m.get("receivedDateTime", "")
             body = (m.get("body") or {}).get("content") or "(无正文)"
-            is_html = 1 if (m.get("body") or {}).get("contentType") == "html" else 0
+            is_html = 1 if ((m.get("body") or {}).get("contentType") or "").lower() == "html" else 0
             conn.execute(
                 "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder)"
                 " VALUES(?,?,?,?,?,?,?,?,?)",
@@ -232,6 +313,7 @@ def fetch_graph(acct, conn):
             known.add(uid_s)
             new += 1
         conn.commit()
+        _graph_folder_state[fkey] = (total_cnt, unread_cnt)
     return new
 
 
@@ -297,8 +379,10 @@ fetch_lock = threading.Lock()
 last_fetch = {"time": None, "result": "尚未收取"}
 
 
-def db():
+def init_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS mails(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -350,8 +434,23 @@ def db():
                  " ON mails(date DESC, id DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mails_account_date"
                  " ON mails(account, date DESC, id DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mails_account_msgid"
+                 " ON mails(account, msgid)")
     conn.commit()
+    conn.close()
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
+
+
+def _safe_decode(data, charset):
+    try:
+        return data.decode(charset or "utf-8", errors="replace")
+    except (LookupError, UnicodeError):
+        return data.decode("utf-8", errors="replace")
 
 
 def decode_str(value):
@@ -360,7 +459,7 @@ def decode_str(value):
     parts = []
     for chunk, charset in decode_header(value):
         if isinstance(chunk, bytes):
-            parts.append(chunk.decode(charset or "utf-8", errors="replace"))
+            parts.append(_safe_decode(chunk, charset))
         else:
             parts.append(chunk)
     return "".join(parts)
@@ -376,7 +475,7 @@ def extract_body(msg):
             payload = part.get_payload(decode=True)
             if payload is None:
                 continue
-            text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+            text = _safe_decode(payload, part.get_content_charset())
             if ctype == "text/html" and html_body is None:
                 html_body = text
             elif ctype == "text/plain" and text_body is None:
@@ -384,7 +483,7 @@ def extract_body(msg):
     else:
         payload = msg.get_payload(decode=True)
         if payload is not None:
-            text = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+            text = _safe_decode(payload, msg.get_content_charset())
             if msg.get_content_type() == "text/html":
                 html_body = text
             else:
@@ -429,17 +528,27 @@ def decode_folder(name):
     return "".join(out)
 
 
-def fetch_account(acct, conn):
-    if acct.get("auth") == "oauth":
+def _imap_connect(acct):
+    """复用未过期的 IMAP 连接，失效时自动重连。"""
+    name = acct["name"]
+    pooled = _imap_pool.get(name)
+    now = time.time()
+    if pooled is not None:
+        imap, p_host, p_user, last_used = pooled
+        if p_host == acct["host"] and p_user == acct["user"] and now - last_used < 180:
+            try:
+                typ, _ = imap.noop()
+                if typ == "OK":
+                    return imap
+            except Exception:
+                pass
         try:
-            return fetch_graph(acct, conn)
-        except RuntimeError as e:
-            # 旧授权只有 IMAP 范围、没有 Graph 权限时退回 IMAP 收取；
-            # 重新授权一次（新范围）后自动走 Graph。
-            if "unauthorized" not in str(e) and "AADSTS" not in str(e):
-                raise
-    new = 0
-    imap = imaplib.IMAP4_SSL(acct["host"], 993, timeout=30)
+            imap.logout()
+        except Exception:
+            pass
+        _imap_pool.pop(name, None)
+
+    imap = imaplib.IMAP4_SSL(acct["host"], 993, timeout=15)
     try:
         imap_id(imap)
         if acct.get("auth") == "oauth":
@@ -447,107 +556,198 @@ def fetch_account(acct, conn):
         else:
             imap.login(acct["user"], acct["password"])
         imap_id(imap)
-        # 所有文件夹（收件箱、垃圾箱、已发送等），跳过 All Mail 避免重复
-        folders = ["INBOX"]
-        try:
-            typ, lst = imap.list()
-            if typ == "OK" and lst:
-                for item in lst:
-                    line = item.decode(errors="replace") if isinstance(item, bytes) else str(item)
-                    if "\\Noselect" in line or "\\All" in line:
-                        continue
-                    m = re.search(r'"([^"]+)"\s*$', line) or re.search(r'(\S+)\s*$', line)
-                    if m:
-                        # LIST 常返回 Inbox/收件箱，与写死的 INBOX 是同一个
-                        # 文件夹，大小写不同导致每封邮件收两遍，这里去重。
-                        decoded = decode_folder(m.group(1)).strip().lower()
-                        # Inbox/收件箱与 INBOX 同一文件夹；QQ 的「其他文件夹」
-                        # 是收件箱镜像，都会让每封邮件收两遍。
-                        if decoded in ("inbox", "收件箱", "其他文件夹"):
-                            continue
-                        if m.group(1) not in folders:
-                            folders.append(m.group(1))
-        except Exception:
-            pass
-        known = {r[0] for r in conn.execute(
-            "SELECT uid FROM mails WHERE account=?", (acct["name"],))}
-        known |= {r[0] for r in conn.execute(
-            "SELECT uid FROM deleted_mails WHERE account=?", (acct["name"],))}
-        known_msgids = {r[0] for r in conn.execute(
-            "SELECT msgid FROM mails WHERE account=? AND msgid IS NOT NULL",
-            (acct["name"],))}
-        for folder in folders:
-            try:
-                typ, _ = imap.select(f'"{folder}"', readonly=True)
-            except Exception:
-                continue
-            if typ != "OK":
-                continue
-            # Only look at the most recent 50 messages per folder each round.
-            status, data = imap.uid("search", None, "ALL")
-            if status != "OK" or not data or not data[0]:
-                continue
-            limit = 50 if folder == "INBOX" else 30
-            for uid in data[0].split()[-limit:]:
-                # 非收件箱 UID 加文件夹前缀，避免各文件夹 UID 撞号
-                uid_s = uid.decode() if folder == "INBOX" else f"{folder}:{uid.decode()}"
-                if uid_s in known:
-                    continue
-                status, msg_data = imap.uid("fetch", uid, "(RFC822)")
-                if status != "OK" or not msg_data or msg_data[0] is None:
-                    continue
-                msg = email.message_from_bytes(msg_data[0][1])
-                msgid = (msg.get("Message-ID") or "").strip()
-                if msgid and msgid in known_msgids:
-                    continue
-                body, is_html = extract_body(msg)
-                try:
-                    dt = parsedate_to_datetime(msg.get("Date", ""))
-                    if dt.tzinfo is not None:
-                        dt = dt.astimezone(timezone(timedelta(hours=8)))
-                    date = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    date = msg.get("Date", "")
-                conn.execute(
-                    "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder,msgid)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (acct["name"], uid_s, decode_str(msg.get("From", "")),
-                     decode_str(msg.get("Subject", "(无主题)")), date, body, is_html,
-                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                     decode_folder(folder), msgid or None))
-                known.add(uid_s)
-                if msgid:
-                    known_msgids.add(msgid)
-                new += 1
-            conn.commit()
-    finally:
+    except Exception:
         try:
             imap.logout()
         except Exception:
             pass
-    return new
+        raise
+    _imap_pool[name] = (imap, acct["host"], acct["user"], now)
+    return imap
+
+
+def _imap_get_folders(acct, imap):
+    name = acct["name"]
+    now = time.time()
+    cached = _imap_folders_cache.get(name)
+    if cached and now - cached[1] < 600:
+        return cached[0]
+    folders = ["INBOX"]
+    try:
+        typ, lst = imap.list()
+        if typ == "OK" and lst:
+            for item in lst:
+                line = item.decode(errors="replace") if isinstance(item, bytes) else str(item)
+                if "\\Noselect" in line or "\\All" in line:
+                    continue
+                m = re.search(r'"([^"]+)"\s*$', line) or re.search(r'(\S+)\s*$', line)
+                if m:
+                    decoded = decode_folder(m.group(1)).strip().lower()
+                    if decoded in ("inbox", "收件箱", "其他文件夹"):
+                        continue
+                    if m.group(1) not in folders:
+                        folders.append(m.group(1))
+    except Exception:
+        pass
+    _imap_folders_cache[name] = (folders, now)
+    return folders
+
+
+def _imap_status(imap, folder):
+    try:
+        typ, resp = imap.status(f'"{folder}"', "(UIDNEXT MESSAGES)")
+        if typ == "OK" and resp and resp[0]:
+            s = resp[0].decode(errors="replace") if isinstance(resp[0], bytes) else str(resp[0])
+            m_uid = re.search(r'UIDNEXT\s+(\d+)', s, re.I)
+            m_msg = re.search(r'MESSAGES\s+(\d+)', s, re.I)
+            if m_uid and m_msg:
+                return (int(m_uid.group(1)), int(m_msg.group(1)))
+    except Exception:
+        pass
+    return None
+
+
+def _save_imap_msg(conn, acct, folder, uid_s, raw_bytes, known, known_msgids):
+    msg = email.message_from_bytes(raw_bytes)
+    msgid = (msg.get("Message-ID") or "").strip()
+    if msgid and msgid in known_msgids:
+        return 0
+    body, is_html = extract_body(msg)
+    try:
+        dt = parsedate_to_datetime(msg.get("Date", ""))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone(timedelta(hours=8)))
+        date = dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        date = msg.get("Date", "")
+    conn.execute(
+        "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder,msgid)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (acct["name"], uid_s, decode_str(msg.get("From", "")),
+         decode_str(msg.get("Subject", "(无主题)")), date, body, is_html,
+         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+         decode_folder(folder), msgid or None))
+    known.add(uid_s)
+    if msgid:
+        known_msgids.add(msgid)
+    return 1
+
+
+def fetch_account(acct, conn):
+    name = acct["name"]
+    if acct.get("auth") == "oauth" and name not in _graph_unsupported:
+        try:
+            return fetch_graph(acct, conn)
+        except RuntimeError as e:
+            if "unauthorized" not in str(e) and "AADSTS" not in str(e):
+                raise
+            _graph_unsupported.add(name)
+
+    for attempt in range(2):
+        imap = _imap_connect(acct)
+        try:
+            new = 0
+            folders = _imap_get_folders(acct, imap)
+            known = {r[0] for r in conn.execute(
+                "SELECT uid FROM mails WHERE account=?", (name,))}
+            known |= {r[0] for r in conn.execute(
+                "SELECT uid FROM deleted_mails WHERE account=?", (name,))}
+            known_msgids = {r[0] for r in conn.execute(
+                "SELECT msgid FROM mails WHERE account=? AND msgid IS NOT NULL",
+                (name,))}
+            for folder in folders:
+                st = _imap_status(imap, folder)
+                fkey = (name, folder)
+                if st is not None:
+                    if st[1] == 0:
+                        _imap_folder_state[fkey] = st
+                        continue
+                    if fkey in _imap_folder_state and _imap_folder_state[fkey] == st:
+                        continue
+                try:
+                    typ, _ = imap.select(f'"{folder}"', readonly=True)
+                except Exception:
+                    continue
+                if typ != "OK":
+                    continue
+                status, data = imap.uid("search", None, "ALL")
+                if status != "OK" or not data or not data[0]:
+                    if st is not None:
+                        _imap_folder_state[fkey] = st
+                    continue
+                limit = 50 if folder == "INBOX" else 30
+                new_uids = []
+                for uid in data[0].split()[-limit:]:
+                    uid_str = uid.decode()
+                    uid_s = uid_str if folder == "INBOX" else f"{folder}:{uid_str}"
+                    if uid_s not in known:
+                        new_uids.append((uid, uid_s))
+                if new_uids:
+                    uid_map = {u.decode(): us for u, us in new_uids}
+                    batch_arg = b",".join(u for u, _ in new_uids)
+                    status, msg_data = imap.uid("fetch", batch_arg, "(RFC822)")
+                    fetched_any = False
+                    if status == "OK" and msg_data:
+                        for item in msg_data:
+                            if not isinstance(item, tuple) or len(item) < 2:
+                                continue
+                            hdr = item[0].decode(errors="replace") if isinstance(item[0], bytes) else str(item[0])
+                            m_uid = re.search(r'UID\s+(\d+)', hdr, re.I)
+                            if m_uid and m_uid.group(1) in uid_map:
+                                new += _save_imap_msg(conn, acct, folder, uid_map[m_uid.group(1)], item[1], known, known_msgids)
+                                fetched_any = True
+                    if not fetched_any:
+                        for uid, uid_s in new_uids:
+                            if uid_s in known:
+                                continue
+                            st_one, md_one = imap.uid("fetch", uid, "(RFC822)")
+                            if st_one == "OK" and md_one and isinstance(md_one[0], tuple):
+                                new += _save_imap_msg(conn, acct, folder, uid_s, md_one[0][1], known, known_msgids)
+                    conn.commit()
+                if st is not None:
+                    _imap_folder_state[fkey] = st
+            _imap_pool[name] = (imap, acct["host"], acct["user"], time.time())
+            return new
+        except (imaplib.IMAP4.abort, OSError):
+            _imap_pool.pop(name, None)
+            try:
+                imap.logout()
+            except Exception:
+                pass
+            if attempt == 1:
+                raise
+    return 0
+
+
+def _run_one_account(acct):
+    lk = _get_acct_lock(acct["name"])
+    with lk:
+        conn = db()
+        try:
+            return f"{acct['name']} +{fetch_account(acct, conn)}"
+        except Exception as e:
+            return f"{acct['name']} 失败: {e}"
+        finally:
+            conn.close()
 
 
 def fetch_all(only=None):
+    accts = [a for a in load_accounts()
+             if not only or a["name"] == only or a["user"] == only]
+    if only:
+        if not accts:
+            return f"未找到账号 {only}"
+        res = "，".join(_run_one_account(a) for a in accts)
+        last_fetch["time"] = datetime.now().strftime("%H:%M:%S")
+        last_fetch["result"] = res
+        return res
+
     if not fetch_lock.acquire(blocking=False):
         return "正在收取中"
     try:
-        accts = [a for a in load_accounts()
-                 if not only or a["name"] == only or a["user"] == only]
-
-        def run(acct):
-            conn = db()
-            try:
-                return f"{acct['name']} +{fetch_account(acct, conn)}"
-            except Exception as e:
-                return f"{acct['name']} 失败: {e}"
-            finally:
-                conn.close()
-
         from concurrent.futures import ThreadPoolExecutor
-        # 最多 10 个邮箱同时收取（用户 2026-12-17 要求），其余排队
-        with ThreadPoolExecutor(max_workers=max(1, min(10, len(accts)))) as pool:
-            results = list(pool.map(run, accts))
+        with ThreadPoolExecutor(max_workers=max(1, min(20, len(accts)))) as pool:
+            results = list(pool.map(_run_one_account, accts))
         last_fetch["time"] = datetime.now().strftime("%H:%M:%S")
         last_fetch["result"] = "，".join(results)
         return last_fetch["result"]
@@ -556,11 +756,112 @@ def fetch_all(only=None):
 
 
 def html_to_text(s):
-    s = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", s)
+    s = re.sub(r"(?is)<(head|script|style).*?>.*?</\1>", " ", s)
+    s = re.sub(r"(?is)<!--.*?-->", " ", s)
     s = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>", "\n", s)
     s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"<[^>]*$", " ", s)
     s = html.unescape(s)
+    s = re.sub(r"[\u200b-\u200f\ufeff\xa0]+", " ", s)
     return re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", s)).strip()
+
+
+_OTP_KW_LIST = [
+    # 中文（简/繁）
+    "一次性验证码", "一次性驗證碼", "一次性密码", "一次性密碼", "一次性代码", "一次性代碼",
+    "验证码", "驗證碼", "校验码", "校驗碼", "动态码", "動態碼",
+    "安全码", "安全碼", "登录码", "登入碼", "确认码", "確認碼", "代码", "代碼",
+    # English
+    r"login\s*otp\s*code", r"otp\s*code", "otp", r"verification\s*code",
+    r"security\s*code", r"sign-?in\s*code", r"login\s*code", r"single-?use\s*code",
+    r"one-?time\s*(?:code|passcode|password)", r"temporary\s*(?:login\s*)?code",
+    r"confirmation\s*code", r"confirm\s*code", r"auth(?:entication)?\s*code",
+    r"two-factor\s*code", r"2fa\s*code", r"verify\s*code", "passcode", r"pin\s*code", "code",
+    # 日本語 / 한국어
+    "認証コード", "確認コード", "ログインコード", "セキュリティコード", "ワンタイムパスワード", "コード",
+    "인증번호", "인증코드", "보안코드", "확인코드", r"일회용\s*코드", r"로그인\s*코드",
+    # Français
+    r"code\s+à\s+usage\s+unique", r"code\s+de\s+vérification", r"code\s+de\s+sécurité",
+    r"code\s+de\s+connexion", r"code\s+de\s+confirmation", r"code\s+unique",
+    # Deutsch
+    "bestätigungscode", "sicherheitscode", "einmalcode", "anmeldecode",
+    "verifizierungscode", "prüfcode",
+    # Español / Português
+    r"código\s+de\s+verificación", r"código\s+de\s+seguridad", r"código\s+de\s+un\s+solo\s+uso",
+    r"código\s+de\s+acceso", r"código\s+de\s+confirmación", r"código\s+único",
+    r"código\s+de\s+verificação", r"código\s+de\s+segurança", "código", "codigo",
+    # Italiano
+    r"codice\s+di\s+verifica", r"codice\s+di\s+sicurezza", r"codice\s+monouso",
+    r"codice\s+di\s+accesso", r"codice\s+di\s+conferma", "codice",
+    # Čeština / Slovenčina (.cz/.sk)
+    r"ověřovací\s+kód", r"bezpečnostní\s+kód", r"jednorázový\s+kód",
+    r"přihlašovací\s+kód", r"potvrzovací\s+kód", r"overovací\s+kód", "kód",
+    # Türkçe (.com.tr)
+    r"doğrulama\s+kodu(?:nuz)?", r"güvenlik\s+kodu(?:nuz)?", r"tek\s+kullanımlık\s+kod",
+    r"giriş\s+kodu(?:nuz)?", r"onay\s+kodu(?:nuz)?", "kodunuz", "kodu", "kod",
+    # Magyar (.hu)
+    r"ellenőrző\s+kód(?:ja)?", r"biztonsági\s+kód(?:ja)?", r"egyszer\s+használatos\s+kód",
+    r"bejelentkezési\s+kód(?:ja)?", r"megerősítő\s+kód(?:ja)?", "kódja",
+    # Polski / Nederlands / Română / Nordics / Suomi
+    r"kod\s+weryfikacyjny", r"kod\s+bezpieczeństwa", r"kod\s+jednorazowy", r"kod\s+logowania",
+    "verificatiecode", "beveiligingscode", r"eenmalige\s+code", "inlogcode", "bevestigingscode",
+    r"cod\s+de\s+verificare", r"cod\s+de\s+securitate", r"cod\s+unic", r"cod\s+de\s+confirmare",
+    "bekræftelseskode", "sikkerhedskode", "engangskode", "engångskod", "verifieringskod",
+    "säkerhetskod", "bekreftelseskode", "sikkerhetskode", "kode",
+    "vahvistuskoodi", "suojakoodi", "kertakäyttökoodi", "koodi",
+    # Ελληνικά (.com.gr) / Русский / Українська
+    r"κωδικός\s+επαλήθευσης", r"κωδικός\s+ασφαλείας", r"κωδικός\s+μίας\s+χρήσης",
+    r"κωδικός\s+εισόδου", "κωδικός",
+    r"код\s+подтверждения", r"код\s+безопасности", r"одноразовый\s+код",
+    r"код\s+доступа", r"код\s+входа", r"код\s+підтвердження", "код",
+    # Tiếng Việt (.com.vn) / ไทย (.co.th) / Bahasa / العربية / עברית
+    r"mã\s+xác\s+minh", r"mã\s+xác\s+nhận", r"mã\s+bảo\s+mật", r"mã\s+đăng\s+nhập", r"mã\s+một\s+lần",
+    "รหัสยืนยัน", "รหัสความปลอดภัย", "รหัสผ่านใช้ครั้งเดียว", "รหัส",
+    r"kode\s+verifikasi", r"kode\s+keamanan", r"kode\s+masuk", r"kode\s+konfirmasi", r"kod\s+pengesahan",
+    r"رمز\s+التحقق", r"رمز\s+الأمان", "الرمز", "كود",
+    r"קוד\s+אימות", r"קוד\s+אבטחה", "קוד",
+]
+_OTP_KW_RE = "(?:" + "|".join(_OTP_KW_LIST) + ")"
+_OTP_CTX_RE = re.compile(_OTP_KW_RE, re.I)
+
+_OTP_PATTERNS = [
+    # Subject/headline like "168637 - Your temporary login code" or "123456 is your verification code"
+    re.compile(
+        r"\b([0-9]{4,8})\s*(?:-|–|—|:)?\s*(?:is\s+your\s+|your\s+(?:temporary\s+)?)?"
+        r"(?:login|sign-?in|single-?use|verification|security|otp|confirmation|2fa|auth(?:entication)?)"
+        r"(?:\s+\w+){0,2}\s*code\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b([0-9]{4,8})\s+(?:是您的|是你的|est\s+votre|ist\s+Ihr|es\s+tu|è\s+il\s+tuo|je\s+váš|az\s+Ön)\s*"
+        + _OTP_KW_RE,
+        re.I,
+    ),
+    # Multilingual keyword followed by code
+    re.compile(
+        _OTP_KW_RE
+        + r"(?:\s*(?:của\s+bạn|ของคุณ|الخاص\s+بك|untuk\s+anda|dành\s+cho\s+bạn))?"
+        + r"\s*(?:is|est|ist|es|è|é|je|van|to|är|er|on|là|adalah|คือ|هو|为|是|為|:|：|=|\s)*"
+        r"[【\[(\"「『«‹'\s]*([0-9]{4,8}|(?=[A-Z0-9]*[0-9])[A-Z0-9]{6,8})\b",
+        re.I,
+    ),
+]
+
+
+def extract_otp(subject, text):
+    """Extract a 4-8 digit/alphanumeric OTP code when the email looks like a verification message."""
+    clean_txt = re.sub(r"[\u200b-\u200f\ufeff\xa0]+", " ", text or "")
+    hay = f"{subject}\n{clean_txt[:3000]}"
+    for pat in _OTP_PATTERNS:
+        m = pat.search(hay)
+        if m:
+            return m.group(1)
+    if _OTP_CTX_RE.search(hay):
+        for m in re.finditer(r"(?m)^\s*([0-9]{4,8})\s*$", hay):
+            code = m.group(1)
+            if not (len(code) == 4 and 1990 <= int(code) <= 2035):
+                return code
+    return ""
 
 
 def translate_text(text, target="zh-CN"):
@@ -660,6 +961,10 @@ def oauth_poll(pid):
                  encrypt_secret(tok["refresh_token"]), pend["client_id"]))
         conn.commit()
         conn.close()
+        _graph_unsupported.discard(name)
+        with _token_lock:
+            for k in [k for k in _token_cache if k[0] == name]:
+                _token_cache.pop(k, None)
         pend["name"] = name
         pend["status"] = "done"
         threading.Thread(target=fetch_all, daemon=True).start()
@@ -693,8 +998,8 @@ color:#5f6368;font-size:14px;display:flex;gap:10px;align-items:center}}
 button{{background:#0b57d0;color:#fff;border:0;border-radius:20px;padding:9px 18px;
 font-size:14px;cursor:pointer;white-space:nowrap}}
 button:hover{{box-shadow:0 1px 4px rgba(0,0,0,.25)}}
-.layout{{display:flex;max-width:1280px;margin:0 auto;align-items:flex-start;padding:0 8px}}
-aside{{width:232px;flex:none;padding:6px 14px 12px 6px;position:sticky;top:62px;max-height:calc(100vh - 70px);overflow-y:auto}}
+.layout{{display:flex;max-width:1440px;margin:0 auto;align-items:flex-start;padding:0 8px}}
+aside{{width:320px;flex:none;padding:6px 14px 12px 6px;position:sticky;top:62px;max-height:calc(100vh - 70px);overflow-y:auto}}
 aside .box{{padding:4px 0}}
 aside a{{display:flex;justify-content:space-between;align-items:center;
 padding:7px 12px 7px 20px;border-radius:0 20px 20px 0;color:#202124;font-size:14px;
@@ -768,6 +1073,12 @@ border-radius:8px;font-size:13.5px}}
 .dot{{width:9px;height:9px;border-radius:50%;background:#0b57d0;flex:none;align-self:center}}
 .star{{background:none;color:#9aa0a6;font-size:19px;padding:2px 4px;box-shadow:none;align-self:flex-end}}
 .star.on{{color:#f9ab00}}
+.otpbtn{{background:#c2e7ff;color:#001d35;border-radius:16px;padding:5px 14px;font-size:13px;font-weight:500;margin-top:6px;display:inline-flex;align-items:center;gap:4px}}
+.otpbtn:hover{{background:#a8d8f8;box-shadow:0 1px 2px rgba(0,0,0,.15)}}
+.otpbtn.copied{{background:#c4eed0;color:#072711}}
+.copybtn{{background:#e9eef6;color:#0b57d0;border-radius:14px;padding:4px 10px;font-size:12px;font-weight:500}}
+.copybtn:hover{{background:#d3e3fd;box-shadow:none}}
+.copybtn.copied{{background:#c4eed0;color:#072711}}
 .overlay{{display:none}}
 @media(max-width:700px){{
  header{{padding:10px 12px}}
@@ -778,7 +1089,7 @@ border-radius:8px;font-size:13.5px}}
  .burger{{display:block}}
  header>button{{padding:9px 13px;font-size:13px}}
  .layout{{padding:0 10px}}
- aside{{display:block;position:fixed;left:0;top:0;bottom:0;width:280px;z-index:50;
+ aside{{display:block;position:fixed;left:0;top:0;bottom:0;width:min(86vw,360px);z-index:50;
   background:#f6f8fc;padding:18px 14px;overflow-y:auto;
   transform:translateX(-105%);transition:transform .22s;box-shadow:2px 0 12px rgba(0,0,0,.18)}}
  body.drawer aside{{transform:none}}
@@ -819,6 +1130,18 @@ async function deleteSel(){{const ids=[...document.querySelectorAll('.sel:checke
  await fetch('/delete',{{method:'POST',body:body}});location.reload();}}
 async function starNow(btn,id){{const r=await fetch('/star?id='+id,{{method:'POST'}});
  const t=await r.text();btn.textContent=t==='1'?'★':'☆';btn.classList.toggle('on',t==='1');}}
+function copyText(btn,text,orig){{
+ const done=()=>{{btn.classList.add('copied');btn.textContent='✓ 已复制';
+  clearTimeout(btn._t);btn._t=setTimeout(()=>{{btn.classList.remove('copied');btn.textContent=orig;}},1500);}};
+ if(navigator.clipboard&&window.isSecureContext){{
+  navigator.clipboard.writeText(text).then(done).catch(()=>fallbackCopy(text,done));
+ }}else{{fallbackCopy(text,done);}}
+}}
+function fallbackCopy(text,cb){{
+ const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+ document.body.appendChild(ta);ta.select();try{{document.execCommand('copy');}}catch(e){{}}
+ document.body.removeChild(ta);if(cb)cb();
+}}
 async function saveOrder(box){{
  const names=[...box.querySelectorAll('.acct')].map(function(x){{return x.dataset.name;}});
  const body=new URLSearchParams({{names:names.join(',')}});
@@ -1096,7 +1419,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         account_filter = parse_qs(parsed.query).get("account", [""])[0]
         q = parse_qs(parsed.query).get("q", [""])[0].strip()
-        sql = ("SELECT id,account,sender,subject,date,substr(body,1,800),"
+        sql = ("SELECT id,account,sender,subject,date,substr(body,1,32768),"
                "is_html,is_read,starred,folder FROM mails WHERE 1=1")
         params = []
         if account_filter:
@@ -1116,7 +1439,12 @@ class Handler(BaseHTTPRequestHandler):
         if q:
             title = f'搜索「{html.escape(q)}」· {len(rows)} 封'
         elif account_filter:
-            title = f'{html.escape(account_filter)} 收件箱 · {len(rows)} 封'
+            acct_js = json.dumps(account_filter)
+            title = (f'{html.escape(account_filter)} '
+                     f'<button type="button" class="copybtn" '
+                     f'onclick="copyText(this,{html.escape(acct_js, quote=True)},\'复制\')" '
+                     f'title="复制邮箱">复制</button> '
+                     f'收件箱 · {len(rows)} 封')
         else:
             title = f'所有收件箱 · {len(rows)} 封'
         toolbar = (f'<div class="toolbar"><label style="display:flex;align-items:center;gap:4px">'
@@ -1130,7 +1458,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             parts = [toolbar]
             for r in rows:
-                snippet = (html_to_text(r[5]) if r[6] else r[5]).replace("\n", " ")[:90]
+                plain_text = html_to_text(r[5]) if (r[6] or "<" in (r[5] or "")[:200]) else (r[5] or "")
+                snippet = plain_text.replace("\n", " ")[:90]
+                otp = extract_otp(r[3], plain_text)
+                otp_html = ""
+                if otp:
+                    otp_label = f"复制代码：{otp}"
+                    otp_js = json.dumps(otp)
+                    otp_lbl_js = json.dumps(otp_label)
+                    otp_html = (f'<div><button type="button" class="otpbtn" '
+                                f'onclick="event.stopPropagation();copyText(this,{html.escape(otp_js, quote=True)},{html.escape(otp_lbl_js, quote=True)})">'
+                                f'{html.escape(otp_label)}</button></div>')
                 sender_name = re.sub(r"\s*<[^>]*>", "", r[2]).strip().strip('"') or r[2]
                 initial = html.escape((sender_name[:1] or "?").upper())
                 color = AVATAR_COLORS[sum(r[2].encode()) % len(AVATAR_COLORS)]
@@ -1151,7 +1489,8 @@ class Handler(BaseHTTPRequestHandler):
                     f'<div class="r2"><span class="tag">{html.escape(r[1])}</span>'
                     f'{folder_tag}'
                     f'<span class="subj">{html.escape(r[3])}</span></div>'
-                    f'<div class="r3">{html.escape(snippet)}</div></div>'
+                    f'<div class="r3">{html.escape(snippet)}</div>'
+                    f'{otp_html}</div>'
                     f'<button class="{star_cls}" onclick="event.stopPropagation();'
                     f'starNow(this,{r[0]})">{star_ch}</button>'
                     f'</div>')
@@ -1450,7 +1789,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    db().close()
+    init_db()
     threading.Thread(target=poll_loop, daemon=True).start()
     print(f"mail collector on :{PORT}, polling every {POLL_SECONDS}s")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
