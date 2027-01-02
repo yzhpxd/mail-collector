@@ -124,12 +124,12 @@ def decrypt_secret(stored):
 def load_accounts():
     conn = db()
     rows = conn.execute(
-        "SELECT name,label,host,user,password,auth,client_id"
+        "SELECT name,label,host,user,password,auth,client_id,COALESCE(tg_notify,0)"
         " FROM accounts ORDER BY sort, id").fetchall()
     conn.close()
     return [{"name": r[0], "label": r[1], "host": r[2], "user": r[3],
              "password": decrypt_secret(r[4]), "auth": r[5] or "password",
-             "client_id": r[6] or ""} for r in rows]
+             "client_id": r[6] or "", "tg_notify": bool(r[7])} for r in rows]
 
 
 # --- Outlook / Microsoft OAuth2（IMAP 密码登录已被微软停用） ---
@@ -302,14 +302,17 @@ def fetch_graph(acct, conn):
                 date = date.strftime("%Y-%m-%d %H:%M")
             except Exception:
                 date = m.get("receivedDateTime", "")
+            subj = m.get("subject") or "(无主题)"
             body = (m.get("body") or {}).get("content") or "(无正文)"
             is_html = 1 if ((m.get("body") or {}).get("contentType") or "").lower() == "html" else 0
-            conn.execute(
+            cur = conn.execute(
                 "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder)"
                 " VALUES(?,?,?,?,?,?,?,?,?)",
-                (acct["name"], uid_s, sender, m.get("subject") or "(无主题)",
+                (acct["name"], uid_s, sender, subj,
                  date, body, is_html,
                  datetime.now().strftime("%Y-%m-%d %H:%M:%S"), fname))
+            if acct.get("tg_notify") and cur.rowcount == 1:
+                notify_new_mail(acct, sender, subj, fname, body, is_html)
             known.add(uid_s)
             new += 1
         conn.commit()
@@ -415,6 +418,8 @@ def init_db():
         conn.execute("ALTER TABLE accounts ADD COLUMN client_id TEXT")
     if "sort" not in acols:
         conn.execute("ALTER TABLE accounts ADD COLUMN sort INTEGER")
+    if "tg_notify" not in acols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN tg_notify INTEGER DEFAULT 0")
     conn.execute("UPDATE accounts SET sort=id WHERE sort IS NULL")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS deleted_mails("
@@ -620,13 +625,17 @@ def _save_imap_msg(conn, acct, folder, uid_s, raw_bytes, known, known_msgids):
         date = dt.strftime("%Y-%m-%d %H:%M")
     except Exception:
         date = msg.get("Date", "")
-    conn.execute(
+    sender = decode_str(msg.get("From", ""))
+    subj = decode_str(msg.get("Subject", "(无主题)"))
+    f_decoded = decode_folder(folder)
+    cur = conn.execute(
         "INSERT OR IGNORE INTO mails(account,uid,sender,subject,date,body,is_html,fetched_at,folder,msgid)"
         " VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (acct["name"], uid_s, decode_str(msg.get("From", "")),
-         decode_str(msg.get("Subject", "(无主题)")), date, body, is_html,
+        (acct["name"], uid_s, sender, subj, date, body, is_html,
          datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-         decode_folder(folder), msgid or None))
+         f_decoded, msgid or None))
+    if acct.get("tg_notify") and cur.rowcount == 1:
+        notify_new_mail(acct, sender, subj, f_decoded, body, is_html)
     known.add(uid_s)
     if msgid:
         known_msgids.add(msgid)
@@ -864,6 +873,57 @@ def extract_otp(subject, text):
     return ""
 
 
+TG_BOT_TOKEN = CFG.get("tg_bot_token", "")
+TG_CHAT_ID = str(CFG.get("tg_chat_id", ""))
+_tg_lock = threading.Lock()
+_tg_pool = None
+
+
+def _send_tg_sync(text):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    payload = json.dumps({
+        "chat_id": TG_CHAT_ID,
+        "text": text,
+        "disable_web_page_preview": True,
+    }).encode()
+    req = urllib.request.Request(
+        url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+    except Exception:
+        pass
+
+
+def notify_new_mail(acct, sender, subject, folder, body, is_html):
+    global _tg_pool
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    plain = html_to_text(body) if (is_html or "<" in (body or "")[:200]) else (body or "")
+    otp = extract_otp(subject, plain)
+    snippet = plain.replace("\n", " ").strip()[:150]
+    lines = [
+        "📩 新邮件提醒",
+        f"邮箱：{acct['name']}",
+        f"发件人：{sender}",
+        f"主题：{subject}",
+    ]
+    if folder and folder.lower() not in ("inbox", "收件箱"):
+        lines.append(f"文件夹：{folder}")
+    if otp:
+        lines.append(f"🔑 验证码：{otp}")
+    if snippet:
+        lines.append(f"摘要：{snippet}")
+    msg = "\n".join(lines)
+    with _tg_lock:
+        if _tg_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _tg_pool = ThreadPoolExecutor(max_workers=2)
+        _tg_pool.submit(_send_tg_sync, msg)
+
+
 def translate_text(text, target="zh-CN"):
     """Free Google Translate endpoint, chunked. Returns translated text."""
     chunks, buf = [], ""
@@ -1079,6 +1139,9 @@ border-radius:8px;font-size:13.5px}}
 .copybtn{{background:#e9eef6;color:#0b57d0;border-radius:14px;padding:4px 10px;font-size:12px;font-weight:500}}
 .copybtn:hover{{background:#d3e3fd;box-shadow:none}}
 .copybtn.copied{{background:#c4eed0;color:#072711}}
+.tgbtn{{background:#e9eef6;color:#444746;border-radius:14px;padding:4px 10px;font-size:12px;font-weight:500}}
+.tgbtn.on{{background:#c4eed0;color:#072711}}
+.tgbtn:hover{{box-shadow:none;opacity:.9}}
 .overlay{{display:none}}
 @media(max-width:700px){{
  header{{padding:10px 12px}}
@@ -1130,6 +1193,19 @@ async function deleteSel(){{const ids=[...document.querySelectorAll('.sel:checke
  await fetch('/delete',{{method:'POST',body:body}});location.reload();}}
 async function starNow(btn,id){{const r=await fetch('/star?id='+id,{{method:'POST'}});
  const t=await r.text();btn.textContent=t==='1'?'★':'☆';btn.classList.toggle('on',t==='1');}}
+async function toggleTg(btn,name){{
+ btn.disabled=true;
+ const r=await fetch('/tg_toggle',{{method:'POST',body:new URLSearchParams({{name:name}})}});
+ const t=await r.text();btn.disabled=false;
+ const on=(t==='1');
+ if(btn.classList.contains('tgbtn')){{
+  btn.classList.toggle('on',on);
+  btn.textContent=on?'🔔 TG提醒:开':'🔕 TG提醒:关';
+ }}else{{
+  btn.textContent=on?'🔔':'🔕';
+  btn.title=on?'点击关闭 TG 新邮件提醒':'点击开启 TG 新邮件提醒';
+ }}
+}}
 function copyText(btn,text,orig){{
  const done=()=>{{btn.classList.add('copied');btn.textContent='✓ 已复制';
   clearTimeout(btn._t);btn._t=setTimeout(()=>{{btn.classList.remove('copied');btn.textContent=orig;}},1500);}};
@@ -1215,6 +1291,9 @@ class Handler(BaseHTTPRequestHandler):
             name = acct["name"]
             label = acct.get("label", name)
             on = "on" if current == name else ""
+            tg_on = acct.get("tg_notify", False)
+            tg_icon = "🔔" if tg_on else "🔕"
+            tg_title = "点击关闭 TG 新邮件提醒" if tg_on else "点击开启 TG 新邮件提醒"
             items.append(
                 f'<div class="acct" draggable="true" data-name="{html.escape(name, quote=True)}" data-search="{html.escape((label + " " + acct["user"]).lower(), quote=True)}">'
                 f'<span class="seq">{seq}</span>'
@@ -1223,6 +1302,9 @@ class Handler(BaseHTTPRequestHandler):
                 f'<span>✉ {html.escape(label)}</span>'
                 f'<span class="cnt">{counts.get(name, 0)}</span></a>'
                 '<span class="ops">'
+                f'<button type="button" title="{tg_title}" style="background:none;color:#5f6368;'
+                f'padding:4px 2px;font-size:13px;box-shadow:none" '
+                f'onclick="toggleTg(this,{html.escape(json.dumps(name), quote=True)})">{tg_icon}</button>'
                 f'<button title="改名" style="background:none;color:#5f6368;'
                 f'padding:4px 2px;font-size:14px;box-shadow:none" '
                 f'onclick="renameAcct(\'{html.escape(name, quote=True)}\','
@@ -1440,10 +1522,17 @@ class Handler(BaseHTTPRequestHandler):
             title = f'搜索「{html.escape(q)}」· {len(rows)} 封'
         elif account_filter:
             acct_js = json.dumps(account_filter)
+            cur_acct = next((a for a in load_accounts() if a["name"] == account_filter), None)
+            tg_on = bool(cur_acct and cur_acct.get("tg_notify"))
+            tg_cls = "tgbtn on" if tg_on else "tgbtn"
+            tg_lbl = "🔔 TG提醒:开" if tg_on else "🔕 TG提醒:关"
             title = (f'{html.escape(account_filter)} '
                      f'<button type="button" class="copybtn" '
                      f'onclick="copyText(this,{html.escape(acct_js, quote=True)},\'复制\')" '
                      f'title="复制邮箱">复制</button> '
+                     f'<button type="button" class="{tg_cls}" '
+                     f'onclick="toggleTg(this,{html.escape(acct_js, quote=True)})" '
+                     f'title="开关此邮箱的 TG 新邮件提醒">{tg_lbl}</button> '
                      f'收件箱 · {len(rows)} 封')
         else:
             title = f'所有收件箱 · {len(rows)} 封'
@@ -1688,6 +1777,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/?account=" + urllib.parse.quote(name))
             self.end_headers()
+            return
+        if urlparse(self.path).path == "/tg_toggle":
+            if not self.authed():
+                self.send_response(401)
+                self.end_headers()
+                return
+            name = parse_qs(data).get("name", [""])[0]
+            conn = db()
+            conn.execute(
+                "UPDATE accounts SET tg_notify=1-COALESCE(tg_notify,0) WHERE name=?",
+                (name,))
+            conn.commit()
+            row = conn.execute(
+                "SELECT COALESCE(tg_notify,0) FROM accounts WHERE name=?",
+                (name,)).fetchone()
+            conn.close()
+            payload = str(row[0] if row else 0).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
             return
         if urlparse(self.path).path == "/star":
             if not self.authed():
