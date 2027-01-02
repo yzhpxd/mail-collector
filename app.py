@@ -1270,6 +1270,10 @@ async function translateNow(btn,id){{const box=document.getElementById('body');
 </script></body></html>"""
 
 
+_login_lock = threading.Lock()
+_login_fails = {}  # ip -> [fail_count, locked_until]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -1590,15 +1594,43 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         data = self.rfile.read(length).decode(errors="replace")
         if self.path == "/login":
+            ip = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or self.client_address[0]
+            now = time.time()
+            with _login_lock:
+                rec = _login_fails.get(ip)
+                if rec and now < rec[1]:
+                    wait_s = int(rec[1] - now) + 1
+                    msg = (f'<p style="text-align:center;margin-top:80px">'
+                           f'登录失败次数过多，请 {wait_s} 秒后再试 '
+                           f'<a href="/login">返回</a></p>')
+                    body = PAGE.format(status="", content=msg, sidebar="", q="", cur_account="").encode()
+                    self.send_response(429)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Retry-After", str(wait_s))
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
             password = parse_qs(data).get("password", [""])[0]
-            if password == WEB_PASSWORD:
+            if hmac.compare_digest(password.encode("utf-8"), WEB_PASSWORD.encode("utf-8")):
+                with _login_lock:
+                    _login_fails.pop(ip, None)
                 token = hashlib.sha256(WEB_PASSWORD.encode()).hexdigest()
+                is_https = self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+                sec = "; Secure" if is_https else ""
                 self.send_response(302)
-                self.send_header("Set-Cookie", f"auth={token}; Path=/; Max-Age=2592000; HttpOnly")
+                self.send_header("Set-Cookie", f"auth={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax{sec}")
                 self.send_header("Location", "/")
                 self.end_headers()
             else:
-                self.send_html('<p style="text-align:center;margin-top:80px">密码不对 '
+                with _login_lock:
+                    cnt, _ = _login_fails.get(ip, [0, 0])
+                    cnt += 1
+                    locked_until = now + 300 if cnt >= 5 else 0
+                    _login_fails[ip] = [0 if locked_until else cnt, locked_until]
+                hint = "，已锁定 5 分钟" if locked_until else f"（还可尝试 {5 - cnt} 次）"
+                self.send_html(f'<p style="text-align:center;margin-top:80px">密码不对{hint} '
                                '<a href="/login">重试</a></p>')
             return
         if self.path == "/send":
